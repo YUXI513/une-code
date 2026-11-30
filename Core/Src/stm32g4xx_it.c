@@ -24,6 +24,7 @@
 /* USER CODE BEGIN Includes */
 #include "buck_pwm.h"
 #include "buck_control.h"
+#include "vofa.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -192,6 +193,14 @@ void SysTick_Handler(void)
   /* USER CODE BEGIN SysTick_IRQn 1 */
 
   /* USER CODE END SysTick_IRQn 1 */
+}
+
+/**
+  * @brief USART1 interrupt handler for nonblocking VOFA+ transmission.
+  */
+void USART1_IRQHandler(void)
+{
+  VOFA_UART_IRQHandler();
 }
 
 /******************************************************************************/

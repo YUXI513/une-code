@@ -27,6 +27,7 @@
 #include "buck_display_filter.h"
 #include "buck_voltage_display.h"
 #include "buck_control.h"
+#include "vofa.h"
 #include <math.h>
 #include <stdio.h>
 /* USER CODE END Includes */
@@ -396,6 +397,7 @@ int main(void)
   BuckPWM_Init();
 #endif
   OLED_Init();
+  VOFA_Init();
   adc_init_status = BuckADC_Init();
   if (adc_init_status == HAL_OK) (void)BuckADC_ReadVoltage();
 #if !BUCK_OPEN_LOOP_TEST
@@ -430,6 +432,7 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     uint32_t now = HAL_GetTick();
+    VOFA_Process();
     uint32_t elapsed = now - sample_tick;
     if (elapsed >= BUCK_ADC_UPDATE_MS)
     {
