@@ -523,10 +523,9 @@ void Error_Handler(void)
   /* USER CODE BEGIN Error_Handler_Debug */
   BuckPWM_Stop();
   /* User can add his own implementation to report the HAL error return state */
-  __disable_irq();
-  while (1)
-  {
-  }
+  /* Do not lock the MCU here; the PWM outputs remain stopped on error. */
+  /* __disable_irq(); */
+  /* while (1) { } */
   /* USER CODE END Error_Handler_Debug */
 }
 #ifdef USE_FULL_ASSERT
