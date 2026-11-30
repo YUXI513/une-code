@@ -1,0 +1,12 @@
+<component name="ProjectRunConfigurationManager">
+  <!-- Fixed 50% open-loop complementary PWM. Builds with the OLED voltage/current monitor.
+       PWM starts after a valid ADC frame. No automatic PID or output-voltage regulation. -->
+  <configuration default="false" name="STM32G474_OPEN_LOOP" type="com.jetbrains.cidr.embedded.openocd.conf.type" factoryName="com.jetbrains.cidr.embedded.openocd.conf.factory" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" PASS_PARENT_ENVS_2="true" PROJECT_NAME="DEMO" TARGET_NAME="DEMO_OPEN_LOOP" CONFIG_NAME="Debug - Debug" version="1" RUN_TARGET_PROJECT_NAME="DEMO" RUN_TARGET_NAME="DEMO_OPEN_LOOP">
+    <openocd version="1" gdb-port="3333" telnet-port="4444" board-config="$PROJECT_DIR$/openocd.cfg" reset-type="INIT" download-type="UPDATED_ONLY">
+      <debugger kind="GDB" isBundled="true" />
+    </openocd>
+    <method v="2">
+      <option name="CLION.COMPOUND.BUILD" enabled="true" />
+    </method>
+  </configuration>
+</component>

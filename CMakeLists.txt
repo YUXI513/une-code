@@ -113,3 +113,13 @@ target_compile_definitions(DEMO_BUCK_CONTROL_AUTO PRIVATE
     BUCK_CONTROL_AUTO_START=1)
 target_link_libraries(DEMO_BUCK_CONTROL_AUTO PRIVATE stm32cubemx STM32_Drivers ${TOOLCHAIN_LINK_LIBRARIES})
 target_link_options(DEMO_BUCK_CONTROL_AUTO PRIVATE "-Wl,-Map=DEMO_BUCK_CONTROL_AUTO.map")
+
+# Fixed 50% open-loop PWM with the shared OLED voltage/current monitor.
+# PID processing is compiled out for this target; ADC must produce one valid
+# frame before the complementary PWM outputs are enabled.
+add_executable(DEMO_OPEN_LOOP EXCLUDE_FROM_ALL ${DEMO_Application_Sources})
+target_compile_definitions(DEMO_OPEN_LOOP PRIVATE
+    ADC_ONLY_TEST=0 BUCK_OPEN_LOOP_TEST=1 BUCK_CONTROL_POWER_STAGE=0
+    BUCK_CONTROL_NOMINAL_BENCH=1)
+target_link_libraries(DEMO_OPEN_LOOP PRIVATE stm32cubemx STM32_Drivers ${TOOLCHAIN_LINK_LIBRARIES})
+target_link_options(DEMO_OPEN_LOOP PRIVATE "-Wl,-Map=DEMO_OPEN_LOOP.map")

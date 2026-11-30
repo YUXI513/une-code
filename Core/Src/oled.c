@@ -41,6 +41,11 @@ static uint8_t TextColumn(char ch, uint32_t column)
     if (ch == '+') return column == 2U ? 0x1cU : 0x08U;
     if (ch == '.') return column == 2U ? 0x60U : 0U;
     if (ch == ':') return column == 2U ? 0x36U : 0U;
+    if (ch == '%')
+    {
+        static const uint8_t percent[5] = {0x63U, 0x13U, 0x08U, 0x64U, 0x63U};
+        return percent[column];
+    }
     return 0U;
 }
 

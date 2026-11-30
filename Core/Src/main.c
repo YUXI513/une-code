@@ -42,6 +42,15 @@
 #ifndef ADC_ONLY_TEST
 #define ADC_ONLY_TEST 1
 #endif
+#ifndef BUCK_OPEN_LOOP_TEST
+#define BUCK_OPEN_LOOP_TEST 0
+#endif
+#if BUCK_OPEN_LOOP_TEST && ADC_ONLY_TEST
+#error "Open-loop PWM target requires ADC_ONLY_TEST=OFF"
+#endif
+#if BUCK_OPEN_LOOP_TEST && BUCK_CONTROL_POWER_STAGE
+#error "Open-loop PWM target must not enable the PID power-stage controller"
+#endif
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -63,6 +72,9 @@ static BuckDisplayFilter input_current_display_filter;
 static BuckDisplayFilter output_current_display_filter;
 static BuckDisplayDigits input_display_digits;
 static BuckDisplayDigits output_display_digits;
+#if BUCK_OPEN_LOOP_TEST
+static uint32_t buck_open_loop_pwm_started;
+#endif
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -266,6 +278,9 @@ static void App_UpdateVoltageDisplay(void)
 #endif
 #if ADC_ONLY_TEST || BUCK_CONTROL_POWER_STAGE
     OLED_SetTextLine(7U, BuckControl_StateText());
+#elif BUCK_OPEN_LOOP_TEST
+    OLED_SetTextLine(7U, buck_open_loop_pwm_started != 0U
+                         ? "OPEN LOOP DUTY 50%" : "OPEN LOOP PWM OFF");
 #else
     OLED_SetTextLine(7U, "OPEN LOOP PWM");
 #endif
@@ -383,10 +398,23 @@ int main(void)
   OLED_Init();
   adc_init_status = BuckADC_Init();
   if (adc_init_status == HAL_OK) (void)BuckADC_ReadVoltage();
+#if !BUCK_OPEN_LOOP_TEST
   BuckControl_Init();
+#endif
   App_UpdateVoltageMonitor();
   App_UpdateVoltageDisplay();
-#if !ADC_ONLY_TEST && !BUCK_CONTROL_POWER_STAGE
+#if BUCK_OPEN_LOOP_TEST
+  if (adc_init_status == HAL_OK && adc_raw_valid != 0U
+      && BuckPWM_SetDuty(0.5f) != 0U)
+  {
+    BuckPWM_Start();
+    if (BuckPWM_IsRunning() != 0U
+        && BuckADC_UsePWMSynchronizedTrigger() == HAL_OK)
+      buck_open_loop_pwm_started = 1U;
+    else
+      BuckPWM_Stop();
+  }
+#elif !ADC_ONLY_TEST && !BUCK_CONTROL_POWER_STAGE
   /* Only compiled after explicitly selecting ADC_ONLY_TEST=OFF. */
   BuckPWM_Start();
 #endif
@@ -410,12 +438,16 @@ int main(void)
       adc_schedule_missed += periods - 1U;
       sample_tick += periods * BUCK_ADC_UPDATE_MS;
       if (adc_init_status == HAL_OK) (void)BuckADC_ReadVoltage();
+#if !BUCK_OPEN_LOOP_TEST
       BuckControl_Process(HAL_GetTick());
+#endif
       App_UpdateVoltageMonitor();
     }
     now = HAL_GetTick();
     /* STOP/START requests are serviced without waiting for OLED refresh. */
+#if !BUCK_OPEN_LOOP_TEST
     BuckControl_Process(now);
+#endif
     if ((uint32_t)(now - display_tick) >= 200U)
     {
       display_tick = now;
