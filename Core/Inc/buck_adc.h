@@ -113,6 +113,8 @@ extern volatile uint32_t adc_vrefbuf_ready, adc_vrefbuf_startup_status;
 extern volatile uint32_t adc_vrefbuf_fault_csr;
 extern volatile float adc_reference_voltage, adc_vdda_voltage;
 extern volatile uint32_t adc_vrefint_raw, adc_vrefint_factory_raw, adc_reference_measured_valid;
+/* ADC1/2/3 single-ended CALFACT snapshots, UINT32_MAX until calibrated. */
+extern volatile uint32_t adc_calfact[3], adc_vrefint_rejected;
 extern volatile uint32_t adc_reference_confirmed, adc_reference_hardware_confirmed;
 /* AMC1200 differential outputs sampled by ADC2:
  * input I+/I- = PB11/ADC2_IN14 and PA5/ADC2_IN13;
