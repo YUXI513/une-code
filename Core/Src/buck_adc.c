@@ -792,38 +792,6 @@ static int WaitForPhaseLatch(void)
     return 0;
 }
 
-/* Input only: sample four positions in each half across successive
- * periods. At 20 kHz, first-rank apertures start at 3.5, 9, 14.5 and
- * 20 us after each compare boundary (47.5 cycles / 21 MHz = 2.26 us).
- * Pair opposite halves and balance ADC2's preceding channel history. */
-static float MeasureInputCycle(float reference)
-{
-    const uint32_t period = TIM1->ARR + 1U, saved = TIM1->CCR4;
-    if (period != 8400U || TIM1->CCR3 != period / 2U ||
-        !(TIM1->CR1 & TIM_CR1_CEN) || !(TIM1->CCMR2 & TIM_CCMR2_OC4PE))
-        return NAN;
-    int32_t sum = 0;
-    uint32_t edge[3], reason = 0U;
-    int ok = 1;
-    for (uint32_t slot = 0; ok && slot < 8U; ++slot)
-    {
-        TIM1->CCR4 = (slot & 1U) * (period / 2U)
-                   + period * (7U + 11U * (slot / 2U)) / 100U;
-        ok = WaitForPhaseLatch();
-        for (uint32_t repeat = 0; ok && repeat < 2U; ++repeat)
-        {
-            if (ReadCurrentEdge(11U + repeat, edge, &reason) != HAL_OK ||
-                !edge[0] || !edge[1] || edge[0] >= ADC_MAX_RAW || edge[1] >= ADC_MAX_RAW)
-                ok = 0;
-            else
-                sum += (int32_t)edge[0] - (int32_t)edge[1];
-        }
-    }
-    TIM1->CCR4 = saved;
-    if (!WaitForPhaseLatch() || !ok) return NAN;
-    return (float)sum * reference / (16.0f * ADC_MAX_RAW);
-}
-
 static float ProbeLowPhase(float reference)
 {
     uint32_t period = TIM1->ARR + 1U, high = TIM1->CCR4;
@@ -1154,12 +1122,11 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
     if (adc_pwm_synchronized && adc_input_current_valid && adc_current_initialized)
     {
         adc_input_low_phase_diff = ProbeLowPhase(batch_reference_voltage);
-        /* Keep CH20/38 as a fixed-phase comparison to CH0/44. */
+        /* Equal phase weights at D=0.5. Keep original feedback and CH24..29.
+         * A missing phase invalidates the display sample, never mix estimators. */
         const float scale = 0.5f / (BUCK_ADC_CURRENT_AMP_GAIN * BUCK_ADC_CURRENT_SHUNT_OHMS);
-        float cycle_diff = isfinite(adc_input_low_phase_diff)
-            ? MeasureInputCycle(batch_reference_voltage) : NAN;
         display_batch[BUCK_ADC_INPUT_CURRENT] = ApplyCalibration(BUCK_ADC_INPUT_CURRENT,
-            cycle_diff / (BUCK_ADC_CURRENT_AMP_GAIN * BUCK_ADC_CURRENT_SHUNT_OHMS));
+            (adc_input_current_diff + adc_input_low_phase_diff) * scale);
         if (adc_output_current_valid)
             display_batch[BUCK_ADC_OUTPUT_CURRENT] = ApplyCalibration(BUCK_ADC_OUTPUT_CURRENT,
                 (adc_output_current_diff + adc_output_low_phase_diff) * scale);
