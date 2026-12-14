@@ -54,18 +54,23 @@ volatile float buck_uncalibrated[BUCK_ADC_SIGNAL_COUNT] = {NAN, NAN, NAN, NAN};
  * CH24 means (A) to confirmed zero and supply readings (A), D=0.5:
  * raw: 0.01123067 0.09643467 0.13917267 0.18162133 0.22307633 0.26534767
  * ref: 0          0.086      0.130      0.173      0.216      0.260
- * Offset includes zero bias. Higher currents have not been validated. */
+ * Keep the fitted slope only. Replace the intercept with -gain * raw_zero
+ * from the subsequent 600 confirmed zero-current frames (CH24/CH25).
+ * Higher currents have not been validated. */
 #if defined(BUCK_OPEN_LOOP_TEST) && BUCK_OPEN_LOOP_TEST
 #define BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN 1.02285188f
-#define BUCK_ADC_INPUT_CURRENT_INITIAL_OFFSET_A (-0.0121393074f)
+#define BUCK_ADC_INPUT_CURRENT_ZERO_A  0.014453f
+#define BUCK_ADC_OUTPUT_CURRENT_ZERO_A 0.005552f
 #else
 #define BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN 1.0f
-#define BUCK_ADC_INPUT_CURRENT_INITIAL_OFFSET_A 0.0f
+#define BUCK_ADC_INPUT_CURRENT_ZERO_A  0.0f
+#define BUCK_ADC_OUTPUT_CURRENT_ZERO_A 0.0f
 #endif
 volatile BuckADCCalibration buck_calibration[BUCK_ADC_SIGNAL_COUNT] = {
     {1.0f, 0.0f}, {1.0f, 0.0f},
-    {BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN, BUCK_ADC_INPUT_CURRENT_INITIAL_OFFSET_A},
-    {1.0f, 0.0f}
+    {BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN,
+     -BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN * BUCK_ADC_INPUT_CURRENT_ZERO_A},
+    {1.0f, -BUCK_ADC_OUTPUT_CURRENT_ZERO_A}
 };
 volatile uint32_t buck_zero_calibration_pending, buck_zero_calibration_samples;
 static double zero_sums[BUCK_ADC_SIGNAL_COUNT];
