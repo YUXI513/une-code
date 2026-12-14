@@ -1,19 +1,60 @@
 #include "vofa.h"
+#include "buck_adc.h"
+#include "buck_display_filter.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
 
 #define VOFA_BAUD_RATE       115200U
-#define VOFA_PERIOD_MS       10U
-#define VOFA_SINE_SAMPLES    100U
-#define VOFA_SINE_SCALE      10000
+#define VOFA_PERIOD_MS       100U /* Full diagnostics exceed a 10 ms 115200-baud slot. */
+#define VOFA_VALUE_SCALE     10000U
 
 static UART_HandleTypeDef vofa_uart;
-static uint8_t vofa_tx_buffer[32];
+static uint8_t vofa_tx_buffer[512];
 static uint8_t vofa_ready;
 static uint32_t vofa_next_tick;
-static uint32_t vofa_phase;
+
+static uint32_t VOFA_ValueMagnitude(float value, float limit, uint32_t *valid, const char **sign)
+{
+    if (!isfinite(value) || value <= -limit || value >= limit)
+    {
+        *valid = 0U;
+        *sign = "";
+        return 0U;
+    }
+
+    *valid = 1U;
+    *sign = (value < 0.0f) ? "-" : "";
+    return (uint32_t)(fabsf(value) * (float)VOFA_VALUE_SCALE + 0.5f);
+}
+
+static uint32_t VOFA_AppendFloat(size_t *length, uint32_t *fields, float value, float limit,
+                                 uint32_t *valid_out)
+{
+    uint32_t valid;
+    const char *sign;
+    uint32_t magnitude = VOFA_ValueMagnitude(value, limit, &valid, &sign);
+    int added = snprintf((char *)vofa_tx_buffer + *length, sizeof(vofa_tx_buffer) - *length,
+                         "%s%s%lu.%04lu", *fields == 0U ? "" : ",", sign,
+                         (unsigned long)(magnitude / VOFA_VALUE_SCALE),
+                         (unsigned long)(magnitude % VOFA_VALUE_SCALE));
+    if (added <= 0 || (size_t)added >= sizeof(vofa_tx_buffer) - *length) return 0U;
+    *length += (size_t)added;
+    ++*fields;
+    if (valid_out != NULL) *valid_out = valid;
+    return 1U;
+}
+
+static uint32_t VOFA_AppendUnsigned(size_t *length, uint32_t *fields, uint32_t value)
+{
+    int added = snprintf((char *)vofa_tx_buffer + *length, sizeof(vofa_tx_buffer) - *length,
+                         "%s%lu", *fields == 0U ? "" : ",", (unsigned long)value);
+    if (added <= 0 || (size_t)added >= sizeof(vofa_tx_buffer) - *length) return 0U;
+    *length += (size_t)added;
+    ++*fields;
+    return 1U;
+}
 
 void VOFA_Init(void)
 {
@@ -63,26 +104,56 @@ void VOFA_Process(void)
     if (HAL_UART_GetState(&vofa_uart) != HAL_UART_STATE_READY)
         return;
 
-    const float phase = (6.28318530718f * (float)vofa_phase)
-                      / (float)VOFA_SINE_SAMPLES;
-    const float sample = sinf(phase);
-    int32_t scaled = (int32_t)(sample * (float)VOFA_SINE_SCALE
-                               + (sample >= 0.0f ? 0.5f : -0.5f));
-    uint32_t magnitude = (scaled < 0) ? (uint32_t)(-scaled) : (uint32_t)scaled;
-    int length = snprintf((char *)vofa_tx_buffer, sizeof(vofa_tx_buffer),
-                          "sine:%s%lu.%04lu\n",
-                          scaled < 0 ? "-" : "",
-                          (unsigned long)(magnitude / VOFA_SINE_SCALE),
-                          (unsigned long)(magnitude % VOFA_SINE_SCALE));
-    if (length <= 0 || (size_t)length >= sizeof(vofa_tx_buffer))
-        return;
+    size_t length = 0U;
+    uint32_t fields = 0U, valid[4];
+    int prefix = snprintf((char *)vofa_tx_buffer, sizeof(vofa_tx_buffer), "sample:");
+    if (prefix <= 0) return;
+    length = (size_t)prefix;
+    /* Preserve existing channels 0..7: Iin, Iout, Uin, Uout, validity x4. */
+    if (!VOFA_AppendFloat(&length, &fields, BuckADC_GetInputCurrentForDisplay(), 100.0f, &valid[0])
+        || !VOFA_AppendFloat(&length, &fields, BuckADC_GetOutputCurrentForDisplay(), 100.0f, &valid[1])
+        || !VOFA_AppendFloat(&length, &fields, BuckADC_GetInputVoltageForDisplay(), 1000.0f, &valid[2])
+        || !VOFA_AppendFloat(&length, &fields, BuckADC_GetOutputVoltageForDisplay(), 1000.0f, &valid[3])) return;
+    for (uint32_t index = 0U; index < 4U; ++index)
+        if (!VOFA_AppendUnsigned(&length, &fields, valid[index])) return;
 
-    if (HAL_UART_Transmit_IT(&vofa_uart, vofa_tx_buffer, (uint16_t)length) == HAL_OK)
+    /* Voltage and current codes retain the same order across ADC modes. */
+    const uint32_t voltage_raw[4] = {
+        adc_input_raw_plus, adc_input_raw_minus, adc_raw_plus, adc_raw_minus
+    };
+    for (uint32_t index = 0U; index < 4U; ++index)
+        if (!VOFA_AppendUnsigned(&length, &fields, voltage_raw[index])) return;
+    for (uint32_t index = 0U; index < 4U; ++index)
+        if (!VOFA_AppendUnsigned(&length, &fields, adc_current_raw[index])) return;
+    if (!VOFA_AppendFloat(&length, &fields, adc_reference_voltage, 10.0f, NULL)
+        || !VOFA_AppendUnsigned(&length, &fields, adc_reference_measured_valid)) return;
+    const float differences[4] = {
+        adc_input_voltage_diff, adc_voltage_diff, adc_input_current_diff, adc_output_current_diff
+    };
+    for (uint32_t index = 0U; index < 4U; ++index)
+        if (!VOFA_AppendFloat(&length, &fields, differences[index], 10.0f, NULL)) return;
+    for (uint32_t index = 0U; index < BUCK_ADC_SIGNAL_COUNT; ++index)
+        if (!VOFA_AppendFloat(&length, &fields, buck_uncalibrated[index], 1000.0f, NULL)) return;
+    const float calibrated[4] = {
+        buck_input_voltage, buck_output_voltage, buck_input_current, buck_output_current
+    };
+    for (uint32_t index = 0U; index < 4U; ++index)
+        if (!VOFA_AppendFloat(&length, &fields, calibrated[index], 1000.0f, NULL)) return;
+    for (uint32_t index = 0U; index < BUCK_ADC_SIGNAL_COUNT; ++index)
     {
-        vofa_phase++;
-        if (vofa_phase >= VOFA_SINE_SAMPLES)
-            vofa_phase = 0U;
+        if (!VOFA_AppendFloat(&length, &fields, buck_signal_stats[index].mean, 1000.0f, NULL)
+            || !VOFA_AppendFloat(&length, &fields, buck_signal_stats[index].standard_deviation, 1000.0f, NULL)
+            || !VOFA_AppendFloat(&length, &fields, buck_signal_stats[index].peak_to_peak, 1000.0f, NULL)) return;
     }
+    const float shown[4] = {
+        buck_input_voltage_display, buck_output_voltage_display,
+        buck_input_current_display, buck_output_current_display
+    };
+    for (uint32_t index = 0U; index < 4U; ++index)
+        if (!VOFA_AppendFloat(&length, &fields, shown[index], 1000.0f, NULL)) return;
+    if (length + 1U >= sizeof(vofa_tx_buffer)) return;
+    vofa_tx_buffer[length++] = '\n';
+    (void)HAL_UART_Transmit_IT(&vofa_uart, vofa_tx_buffer, (uint16_t)length);
 }
 
 void VOFA_UART_IRQHandler(void)

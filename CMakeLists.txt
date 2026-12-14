@@ -124,3 +124,29 @@ target_compile_definitions(DEMO_OPEN_LOOP PRIVATE
     BUCK_CONTROL_NOMINAL_BENCH=1)
 target_link_libraries(DEMO_OPEN_LOOP PRIVATE stm32cubemx STM32_Drivers ${TOOLCHAIN_LINK_LIBRARIES})
 target_link_options(DEMO_OPEN_LOOP PRIVATE "-Wl,-Map=DEMO_OPEN_LOOP.map")
+
+# ADC-only comparison images: PWM remains off. The open-loop/PID targets keep
+# their 6.5-cycle ADC1 quiet-window timing and never enable hardware OSR.
+function(add_adc_comparison target sample_time oversample_ratio)
+    add_executable(${target} EXCLUDE_FROM_ALL ${DEMO_Application_Sources})
+    target_compile_definitions(${target} PRIVATE
+        ADC_ONLY_TEST=1
+        BUCK_ADC_VOLTAGE_SAMPLE_TIME=${sample_time}
+        BUCK_ADC_OVERSAMPLE_RATIO=${oversample_ratio})
+    target_link_libraries(${target} PRIVATE stm32cubemx STM32_Drivers ${TOOLCHAIN_LINK_LIBRARIES})
+    target_link_options(${target} PRIVATE "-Wl,-Map=${target}.map")
+endfunction()
+add_adc_comparison(DEMO_ADC_COMPARE_47 ADC_SAMPLETIME_47CYCLES_5 0)
+add_adc_comparison(DEMO_ADC_COMPARE_92 ADC_SAMPLETIME_92CYCLES_5 0)
+add_adc_comparison(DEMO_ADC_COMPARE_OSR16 ADC_SAMPLETIME_47CYCLES_5 16)
+add_adc_comparison(DEMO_ADC_COMPARE_OSR64 ADC_SAMPLETIME_47CYCLES_5 64)
+
+# "无控制无触发PWM": direct 50% complementary PWM on the existing PA10/PB15
+# pins. This image bypasses ADC, PID, ADC trigger setup and application start logic.
+add_executable(DEMO_PWM_NO_CONTROL_NO_TRIGGER EXCLUDE_FROM_ALL ${DEMO_Application_Sources})
+target_compile_definitions(DEMO_PWM_NO_CONTROL_NO_TRIGGER PRIVATE
+    ADC_ONLY_TEST=0 BUCK_OPEN_LOOP_TEST=0 BUCK_CONTROL_POWER_STAGE=0
+    BUCK_CONTROL_NOMINAL_BENCH=1 BUCK_NO_CONTROL_NO_TRIGGER_PWM=1)
+target_link_libraries(DEMO_PWM_NO_CONTROL_NO_TRIGGER PRIVATE stm32cubemx STM32_Drivers ${TOOLCHAIN_LINK_LIBRARIES})
+target_link_options(DEMO_PWM_NO_CONTROL_NO_TRIGGER PRIVATE
+    "-Wl,-Map=DEMO_PWM_NO_CONTROL_NO_TRIGGER.map")

@@ -5,6 +5,18 @@
 #define ADC_POLL_TIMEOUT_MS  2U
 #define ADC_SEQUENCE_RANKS   BUCK_ADC_REGULAR_RANK_COUNT
 #define ADC_MAX_RAW          4095U
+#if defined(BUCK_OPEN_LOOP_TEST) && BUCK_OPEN_LOOP_TEST
+#define OPEN_CURRENT_SYNC 1
+#else
+#define OPEN_CURRENT_SYNC 0
+#endif
+#if BUCK_ADC_OVERSAMPLE_RATIO == 64U
+#define ADC_FRAME_MAX_MS     5U
+#elif BUCK_ADC_OVERSAMPLE_RATIO == 16U
+#define ADC_FRAME_MAX_MS     3U
+#else
+#define ADC_FRAME_MAX_MS     2U
+#endif
 
 volatile uint32_t adc_raw_plus, adc_raw_minus;
 volatile uint32_t adc_input_raw_plus, adc_input_raw_minus;
@@ -25,6 +37,7 @@ volatile uint32_t adc_vrefbuf_ready, adc_vrefbuf_fault_csr;
 volatile uint32_t adc_vrefbuf_startup_status = HAL_ERROR;
 volatile float adc_reference_voltage = BUCK_ADC_REFERENCE_VOLTS;
 volatile float adc_vdda_voltage = BUCK_ADC_VDDA_VOLTS;
+volatile uint32_t adc_vrefint_raw, adc_vrefint_factory_raw, adc_reference_measured_valid;
 volatile uint32_t adc_reference_confirmed = BUCK_ADC_REFERENCE_CONFIRMED;
 volatile uint32_t adc_reference_hardware_confirmed = BUCK_ADC_REFERENCE_HARDWARE_CONFIRMED;
 volatile uint32_t adc_current_raw[4];
@@ -33,6 +46,24 @@ volatile uint32_t adc_input_current_error_code = BUCK_ADC_CURRENT_ERR_INIT;
 volatile uint32_t adc_output_current_error_code = BUCK_ADC_CURRENT_ERR_INIT;
 volatile uint32_t adc_current_sample_ms;
 volatile float buck_input_current = NAN, buck_output_current = NAN;
+/* Display-only outlier rejection. Control/fault readings retain all frames. */
+static float display_batch[BUCK_ADC_SIGNAL_COUNT] = {NAN, NAN, NAN, NAN};
+volatile float adc_input_current_diff = NAN, adc_output_current_diff = NAN;
+volatile float buck_uncalibrated[BUCK_ADC_SIGNAL_COUNT] = {NAN, NAN, NAN, NAN};
+/* Open-loop bench fit, through zero, from two synchronous ADC/meter pairs:
+ * 0.2339 A -> 0.209 A and 0.4336 A -> 0.389 A. Provisional: validate at
+ * other loads before using the result outside this open-loop target. */
+#if defined(BUCK_OPEN_LOOP_TEST) && BUCK_OPEN_LOOP_TEST
+#define BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN 0.89632968f
+#else
+#define BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN 1.0f
+#endif
+volatile BuckADCCalibration buck_calibration[BUCK_ADC_SIGNAL_COUNT] = {
+    {1.0f, 0.0f}, {1.0f, 0.0f},
+    {BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN, 0.0f}, {1.0f, 0.0f}
+};
+volatile uint32_t buck_zero_calibration_pending, buck_zero_calibration_samples;
+static double zero_sums[BUCK_ADC_SIGNAL_COUNT];
 volatile BuckADCRawStats adc_input_stats[2];
 volatile uint32_t adc_input_full_total[2], adc_input_zero_total[2];
 volatile uint32_t adc_diagnostic_batches;
@@ -40,12 +71,106 @@ volatile BuckADCFirstInputRail adc_first_input_rail;
 
 static ADC_HandleTypeDef hadc1;
 static ADC_HandleTypeDef hadc2;
+static ADC_HandleTypeDef hadc3;
 static uint32_t adc_initialized;
 static uint32_t adc_current_initialized;
 static uint32_t adc_pwm_synchronized;
 static uint32_t init_error;
 static uint32_t first_rail_batch_active;
 static uint32_t recovered_input_rail_streak;
+static uint32_t adc_vrefint_initialized, adc_vrefint_last_ms, adc_vrefint_last_good_ms;
+
+static float ApplyCalibration(BuckADCSignal signal, float raw)
+{
+    return buck_calibration[signal].gain * raw + buck_calibration[signal].offset;
+}
+
+HAL_StatusTypeDef BuckADC_StartZeroCalibration(uint32_t user_confirmed_zero)
+{
+    if (user_confirmed_zero != 1U || adc_initialized == 0U)
+        return HAL_ERROR;
+    for (uint32_t index = 0U; index < BUCK_ADC_SIGNAL_COUNT; ++index)
+        zero_sums[index] = 0.0;
+    buck_zero_calibration_samples = 0U;
+    buck_zero_calibration_pending = 1U;
+    return HAL_OK;
+}
+
+HAL_StatusTypeDef BuckADC_SetCalibrationPoints(BuckADCSignal signal,
+                                               const float *raw, const float *actual,
+                                               uint32_t count)
+{
+    if (signal >= BUCK_ADC_SIGNAL_COUNT || raw == NULL || actual == NULL || count < 2U || count > 32U)
+        return HAL_ERROR;
+    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    for (uint32_t index = 0U; index < count; ++index)
+    {
+        if (!isfinite(raw[index]) || !isfinite(actual[index])) return HAL_ERROR;
+        const double x = raw[index], y = actual[index];
+        sx += x; sy += y; sxx += x * x; sxy += x * y;
+    }
+    const double denominator = (double)count * sxx - sx * sx;
+    if (denominator <= 1.0e-12) return HAL_ERROR;
+    const double gain = ((double)count * sxy - sx * sy) / denominator;
+    const double offset = (sy - gain * sx) / (double)count;
+    if (!isfinite(gain) || !isfinite(offset) || gain <= 0.0 || gain > 2.0 || fabs(offset) > 100.0)
+        return HAL_ERROR;
+    buck_calibration[signal].gain = (float)gain;
+    buck_calibration[signal].offset = (float)offset;
+    return HAL_OK;
+}
+
+static void AccumulateZeroCalibration(void)
+{
+    if (buck_zero_calibration_pending == 0U)
+        return;
+    if (adc_raw_valid == 0U || adc_input_current_valid == 0U || adc_output_current_valid == 0U
+        || (adc_error_code & ~(BUCK_ADC_ERR_REFERENCE | BUCK_ADC_ERR_NEGATIVE)) != 0U)
+    {
+        buck_zero_calibration_samples = 0U;
+        for (uint32_t index = 0U; index < BUCK_ADC_SIGNAL_COUNT; ++index) zero_sums[index] = 0.0;
+        return;
+    }
+    for (uint32_t index = 0U; index < BUCK_ADC_SIGNAL_COUNT; ++index)
+    {
+        if (!isfinite(buck_uncalibrated[index])) return;
+        zero_sums[index] += (double)buck_uncalibrated[index];
+    }
+    if (++buck_zero_calibration_samples < 128U)
+        return;
+    for (uint32_t index = 0U; index < BUCK_ADC_SIGNAL_COUNT; ++index)
+        buck_calibration[index].offset = (float)(-buck_calibration[index].gain *
+                                                 zero_sums[index] / 128.0);
+    buck_zero_calibration_pending = 0U;
+}
+
+static void UpdateReferenceMeasurement(void)
+{
+    if (adc_reference_measured_valid != 0U
+        && (uint32_t)(HAL_GetTick() - adc_vrefint_last_good_ms) > 1000U)
+        adc_reference_measured_valid = 0U;
+    if (adc_vrefint_initialized == 0U ||
+        (uint32_t)(HAL_GetTick() - adc_vrefint_last_ms) < 100U)
+        return;
+    adc_vrefint_last_ms = HAL_GetTick();
+    if (HAL_ADC_Start(&hadc3) != HAL_OK)
+        return;
+    HAL_StatusTypeDef status = HAL_ADC_PollForConversion(&hadc3, ADC_POLL_TIMEOUT_MS);
+    uint32_t raw = status == HAL_OK ? HAL_ADC_GetValue(&hadc3) : 0U;
+    if (HAL_ADC_Stop(&hadc3) != HAL_OK || raw == 0U || raw >= ADC_MAX_RAW)
+        return;
+    const uint32_t factory = *VREFINT_CAL_ADDR;
+    if (factory == 0U || factory == 0xFFFFU)
+        return;
+    const float measured = ((float)factory * (float)VREFINT_CAL_VREF) / (1000.0f * (float)raw);
+    if (!isfinite(measured) || measured < 2.0f || measured > 3.3f)
+        return;
+    adc_vrefint_raw = raw;
+    adc_vrefint_factory_raw = factory;
+    adc_reference_voltage = measured;
+    adc_reference_measured_valid = 1U;
+    adc_vrefint_last_good_ms = HAL_GetTick();
+}
 
 static void IncrementDiagnostic(volatile uint32_t *count)
 {
@@ -268,6 +393,7 @@ static void InitializeCurrentADC(GPIO_InitTypeDef *gpio,
     {
         channel.Channel = current_channels[rank];
         channel.Rank = current_ranks[rank];
+        channel.SamplingTime = BUCK_ADC_CURRENT_SAMPLE_TIME;
         if (HAL_ADC_ConfigChannel(&hadc2, &channel) != HAL_OK)
         {
             adc_input_current_error_code = BUCK_ADC_CURRENT_ERR_INIT;
@@ -316,8 +442,9 @@ HAL_StatusTypeDef BuckADC_Init(void)
 
     status = InitializeReference();
     if (status != HAL_OK) return status;
-    clock.PeriphClockSelection = RCC_PERIPHCLK_ADC12;
+    clock.PeriphClockSelection = RCC_PERIPHCLK_ADC12 | RCC_PERIPHCLK_ADC345;
     clock.Adc12ClockSelection = RCC_ADC12CLKSOURCE_SYSCLK;
+    clock.Adc345ClockSelection = RCC_ADC345CLKSOURCE_SYSCLK;
     status = HAL_RCCEx_PeriphCLKConfig(&clock);
     if (status != HAL_OK)
     {
@@ -325,6 +452,7 @@ HAL_StatusTypeDef BuckADC_Init(void)
         return Fail(init_error, status);
     }
     __HAL_RCC_ADC12_CLK_ENABLE();
+    __HAL_RCC_ADC345_CLK_ENABLE();
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOB_CLK_ENABLE();
     __HAL_RCC_GPIOC_CLK_ENABLE();
@@ -355,7 +483,18 @@ HAL_StatusTypeDef BuckADC_Init(void)
     hadc1.Init.SamplingMode = ADC_SAMPLING_MODE_NORMAL;
     hadc1.Init.DMAContinuousRequests = DISABLE;
     hadc1.Init.Overrun = ADC_OVR_DATA_PRESERVED;
-    hadc1.Init.OversamplingMode = DISABLE;
+    hadc1.Init.OversamplingMode = BUCK_ADC_OVERSAMPLE_RATIO == 0U ? DISABLE : ENABLE;
+#if BUCK_ADC_OVERSAMPLE_RATIO == 16U
+    hadc1.Init.Oversampling.Ratio = ADC_OVERSAMPLING_RATIO_16;
+    hadc1.Init.Oversampling.RightBitShift = ADC_RIGHTBITSHIFT_4;
+#elif BUCK_ADC_OVERSAMPLE_RATIO == 64U
+    hadc1.Init.Oversampling.Ratio = ADC_OVERSAMPLING_RATIO_64;
+    hadc1.Init.Oversampling.RightBitShift = ADC_RIGHTBITSHIFT_6;
+#endif
+#if BUCK_ADC_OVERSAMPLE_RATIO != 0U
+    hadc1.Init.Oversampling.TriggeredMode = ADC_TRIGGEREDMODE_SINGLE_TRIGGER;
+    hadc1.Init.Oversampling.OversamplingStopReset = ADC_REGOVERSAMPLING_CONTINUED_MODE;
+#endif
     /* The installed G4 HAL exits deep-power-down, enables the ADC internal
      * regulator and waits tADCVREG_STUP here. This is NOT VREFBUF. */
     status = HAL_ADC_Init(&hadc1);
@@ -377,7 +516,7 @@ HAL_StatusTypeDef BuckADC_Init(void)
         init_error = BUCK_ADC_ERR_CALIBRATION;
         return Fail(init_error, status);
     }
-    channel.SamplingTime = ADC_SAMPLETIME_6CYCLES_5;
+    channel.SamplingTime = BUCK_ADC_VOLTAGE_SAMPLE_TIME;
     channel.SingleDiff = ADC_SINGLE_ENDED;
     channel.OffsetNumber = ADC_OFFSET_NONE;
     channel.Offset = 0U;
@@ -404,6 +543,26 @@ HAL_StatusTypeDef BuckADC_Init(void)
     adc_initialized = 1U;
     adc_pwm_synchronized = 0U;
     InitializeCurrentADC(&gpio, &channel);
+#if OPEN_CURRENT_SYNC
+    /* PB11 is also ADC1_IN14. Its sample time is independent of the
+     * ADC1 voltage ranks (channels 1..4). Keep both input apertures equal. */
+    LL_ADC_SetChannelSamplingTime(ADC1, LL_ADC_CHANNEL_14, BUCK_ADC_CURRENT_SAMPLE_TIME);
+#endif
+    /* ADC3 owns VREFINT; it is independent of ADC1/2 scan order and trigger. */
+    hadc3.Instance = ADC3;
+    hadc3.Init = hadc1.Init;
+    hadc3.Init.NbrOfConversion = 1U;
+    hadc3.Init.OversamplingMode = DISABLE;
+    hadc3.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+    hadc3.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+    ADC_ChannelConfTypeDef reference_channel = channel;
+    reference_channel.Channel = ADC_CHANNEL_VREFINT;
+    reference_channel.Rank = ADC_REGULAR_RANK_1;
+    reference_channel.SamplingTime = ADC_SAMPLETIME_247CYCLES_5;
+    if (HAL_ADC_Init(&hadc3) == HAL_OK
+        && HAL_ADCEx_Calibration_Start(&hadc3, ADC_SINGLE_ENDED) == HAL_OK
+        && HAL_ADC_ConfigChannel(&hadc3, &reference_channel) == HAL_OK)
+        adc_vrefint_initialized = 1U;
     adc_last_hal_status = HAL_OK;
     return HAL_OK;
 }
@@ -489,13 +648,97 @@ static HAL_StatusTypeDef ReadFrame(uint32_t values[5], uint32_t rank_raw[ADC_SEQ
         init_error = BUCK_ADC_ERR_STOP;
         status = stopped;
     }
-    if (status == HAL_OK && (uint32_t)(HAL_GetTick() - started) >= 2U)
+    if (status == HAL_OK && (uint32_t)(HAL_GetTick() - started) >= ADC_FRAME_MAX_MS)
     {
         *reason = BUCK_ADC_ERR_STALE; /* Reject a debugger-stalled sequence. */
         status = HAL_TIMEOUT;
     }
     return status;
 }
+
+#if OPEN_CURRENT_SYNC
+/* No regular group is active here. TIM1 TRGO2 clocks both injected
+ * sequencers. ES0430 2.7.8: repeat each channel and keep the first rank.
+ * AutoWait holds the injected results until JEOS is cleared. */
+static HAL_StatusTypeDef ReadCurrentEdge(uint32_t output_channel, uint32_t edge[3],
+                                         uint32_t *reason)
+{
+    const uint32_t trigger = LL_ADC_INJ_TRIG_EXT_TIM1_TRGO2;
+    ADC1->JSQR = trigger | (1U << ADC_JSQR_JL_Pos)
+        | (14U << ADC_JSQR_JSQ1_Pos) | (14U << ADC_JSQR_JSQ2_Pos);
+    ADC2->JSQR = trigger | (3U << ADC_JSQR_JL_Pos)
+        | (13U << ADC_JSQR_JSQ1_Pos) | (13U << ADC_JSQR_JSQ2_Pos)
+        | (output_channel << ADC_JSQR_JSQ3_Pos) | (output_channel << ADC_JSQR_JSQ4_Pos);
+    /* Arm the longer scan first. If the trigger splits the two starts,
+     * ADC1 cannot have completed when ADC2 finishes. Reject that pair. */
+    uint32_t start = HAL_GetTick();
+    HAL_StatusTypeDef status = HAL_ADCEx_InjectedStart(&hadc2);
+    if (status == HAL_OK) status = HAL_ADCEx_InjectedStart(&hadc1);
+    if (status == HAL_OK)
+    {
+        while ((ADC2->ISR & ADC_ISR_JEOS) == 0U)
+        {
+            if (HAL_GetTick() - start >= ADC_POLL_TIMEOUT_MS)
+            {
+                status = HAL_TIMEOUT;
+                break;
+            }
+        }
+        if (status == HAL_OK && ((ADC1->ISR & ADC_ISR_JEOS) == 0U
+            || ((ADC1->ISR | ADC2->ISR) & (ADC_ISR_JQOVF | ADC_ISR_OVR)) != 0U))
+        {
+            *reason |= BUCK_ADC_CURRENT_ERR_SEQUENCE;
+            status = HAL_ERROR;
+        }
+        if (status == HAL_OK)
+        {
+            edge[0] = ADC1->JDR1; /* PB11 */
+            edge[1] = ADC2->JDR1; /* PA5 */
+            edge[2] = ADC2->JDR3; /* PC5 or PB2 */
+        }
+    }
+    HAL_StatusTypeDef stop1 = HAL_ADCEx_InjectedStop(&hadc1);
+    HAL_StatusTypeDef stop2 = HAL_ADCEx_InjectedStop(&hadc2);
+    if (stop1 != HAL_OK || stop2 != HAL_OK)
+    {
+        if (stop1 != HAL_OK)
+        {
+            adc_initialized = 0U;
+            init_error = BUCK_ADC_ERR_STOP;
+        }
+        adc_current_initialized = 0U;
+        status = HAL_ERROR;
+    }
+    if (status != HAL_OK)
+        *reason |= status == HAL_TIMEOUT ? BUCK_ADC_CURRENT_ERR_TIMEOUT : BUCK_ADC_CURRENT_ERR_SAMPLE;
+    return status;
+}
+
+static HAL_StatusTypeDef ReadCurrentPair(uint32_t sample, uint32_t values[4],
+                                         uint32_t *reason, uint32_t *input_rail)
+{
+    uint32_t edge[2][3];
+    /* Discard the first sequence after the idle interval (ES0430 2.7.9). */
+    if (sample == 0U && ReadCurrentEdge(11U, edge[0], reason) != HAL_OK)
+        return HAL_ERROR;
+    /* PC5 and PB2 only have ADC2. Use identical rank/time on successive
+     * triggers, alternating +/- then -/+ to balance linear drift. */
+    for (uint32_t i = 0; i < 2U; ++i)
+    {
+        uint32_t side = (sample & 1U) ^ i;
+        if (ReadCurrentEdge(11U + side, edge[side], reason) != HAL_OK)
+            return HAL_ERROR;
+        values[2U + side] = edge[side][2];
+        for (uint32_t pin = 0; pin < 2U; ++pin)
+            if (edge[side][pin] == 0U || edge[side][pin] >= ADC_MAX_RAW)
+                *input_rail = 1U;
+    }
+    /* Keep both counts until the batch conversion to volts. */
+    values[0] = edge[0][0] + edge[1][0];
+    values[1] = edge[0][1] + edge[1][1];
+    return HAL_OK;
+}
+#endif
 
 static HAL_StatusTypeDef ReadCurrentFrame(uint32_t values[4], uint32_t *reason)
 {
@@ -550,6 +793,8 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
     uint32_t batch_started = HAL_GetTick();
     uint32_t sums[4] = {0U};
     uint32_t current_sums[4] = {0U};
+    int32_t display_diff_sum[BUCK_ADC_SIGNAL_COUNT] = {0};
+    int32_t display_diff_max[BUCK_ADC_SIGNAL_COUNT] = {INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN};
     uint32_t current_frames = 0U;
     uint32_t current_input_rail = 0U, current_output_rail = 0U;
     uint32_t current_read_error = 0U;
@@ -565,6 +810,13 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
     adc_output_current_valid = 0U;
     buck_input_current = NAN;
     buck_output_current = NAN;
+    adc_input_current_diff = NAN;
+    adc_output_current_diff = NAN;
+    for (uint32_t index = 0U; index < BUCK_ADC_SIGNAL_COUNT; ++index)
+    {
+        buck_uncalibrated[index] = NAN;
+        display_batch[index] = NAN;
+    }
     if (adc_current_initialized != 0U)
     {
         adc_input_current_error_code = 0U;
@@ -576,6 +828,10 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
     }
     if (!ReferenceModeHealthy())
         return ReferenceFault(BUCK_ADC_ERR_VREFBUF_READY, HAL_ERROR);
+    /* Freeze the reference used by this complete ADC1/ADC2 batch. */
+    UpdateReferenceMeasurement();
+    const float batch_reference_voltage = adc_reference_voltage;
+    const uint32_t input_count_scale = OPEN_CURRENT_SYNC && adc_pwm_synchronized ? 2U : 1U;
     for (uint32_t sample = 0U; sample < BUCK_ADC_AVERAGE_COUNT; ++sample)
     {
         uint32_t values[5] = {0U};
@@ -590,13 +846,32 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
         {
             uint32_t current_values[4] = {0U};
             uint32_t current_reason = 0U;
-            if (ReadCurrentFrame(current_values, &current_reason) == HAL_OK)
+            HAL_StatusTypeDef current_status;
+#if OPEN_CURRENT_SYNC
+            if (adc_pwm_synchronized)
+                current_status = ReadCurrentPair(sample, current_values, &current_reason, &current_input_rail);
+            else
+#endif
+                current_status = ReadCurrentFrame(current_values, &current_reason);
+            if (adc_initialized == 0U)
+            {
+                FinishInputDiagnosticBatch(HAL_ERROR, BUCK_ADC_ERR_STOP);
+                return Fail(BUCK_ADC_ERR_STOP, HAL_ERROR);
+            }
+            if (current_status == HAL_OK)
             {
                 ++current_frames;
+#if !OPEN_CURRENT_SYNC
+                int32_t output_diff = (int32_t)current_values[2] - (int32_t)current_values[3];
+                display_diff_sum[BUCK_ADC_OUTPUT_CURRENT] += output_diff;
+                if (output_diff > display_diff_max[BUCK_ADC_OUTPUT_CURRENT])
+                    display_diff_max[BUCK_ADC_OUTPUT_CURRENT] = output_diff;
+#endif
                 for (uint32_t index = 0U; index < 4U; ++index)
                 {
                     current_sums[index] += current_values[index];
-                    if (current_values[index] == 0U || current_values[index] == ADC_MAX_RAW)
+                    if ((index >= 2U || input_count_scale == 1U)
+                        && (current_values[index] == 0U || current_values[index] == ADC_MAX_RAW))
                     {
                         if (index < 2U) current_input_rail = 1U;
                         else current_output_rail = 1U;
@@ -606,7 +881,7 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
             else
             {
                 current_read_error |= current_reason;
-                /* ADC2 is display-only. A failed scan invalidates current
+                /* A failed current scan invalidates current
                  * readouts but must never reject good ADC1 voltage feedback. */
             }
         }
@@ -631,6 +906,16 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
             output_rail = BUCK_ADC_ERR_RAIL;
         sums[0] += input_plus;
         for (uint32_t index = 1U; index < 4U; ++index) sums[index] += values[index];
+        int32_t voltage_diff[2] = {
+            (int32_t)input_plus - (int32_t)values[1],
+            (int32_t)values[2] - (int32_t)values[3]
+        };
+        for (uint32_t pair = 0U; pair < 2U; ++pair)
+        {
+            display_diff_sum[pair] += voltage_diff[pair];
+            if (voltage_diff[pair] > display_diff_max[pair])
+                display_diff_max[pair] = voltage_diff[pair];
+        }
     }
     if (recovered_input_rail != 0U)
     {
@@ -659,28 +944,51 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
     adc_current_sample_ms = HAL_GetTick();
     if (current_frames == BUCK_ADC_AVERAGE_COUNT && ReferenceScaleUsable())
     {
-        float raw_scale = adc_reference_voltage /
+        float raw_scale = batch_reference_voltage /
                           ((float)ADC_MAX_RAW * BUCK_ADC_AVERAGE_COUNT);
         for (uint32_t index = 0U; index < 4U; ++index)
-            adc_current_raw[index] = (current_sums[index] + BUCK_ADC_AVERAGE_COUNT / 2U)
-                                     / BUCK_ADC_AVERAGE_COUNT;
+        {
+            uint32_t count = BUCK_ADC_AVERAGE_COUNT * (index < 2U ? input_count_scale : 1U);
+            adc_current_raw[index] = (current_sums[index] + count / 2U) / count;
+        }
         if (current_input_rail != 0U)
             adc_input_current_error_code |= BUCK_ADC_CURRENT_ERR_RAIL;
         else
         {
-            buck_input_current = (((float)current_sums[0] - (float)current_sums[1])
-                                  * raw_scale)
-                                 / (BUCK_ADC_CURRENT_AMP_GAIN * BUCK_ADC_CURRENT_SHUNT_OHMS);
+            adc_input_current_diff = ((float)current_sums[0] - (float)current_sums[1])
+                                     * (raw_scale / (float)input_count_scale);
+            buck_uncalibrated[BUCK_ADC_INPUT_CURRENT] = adc_input_current_diff
+                / (BUCK_ADC_CURRENT_AMP_GAIN * BUCK_ADC_CURRENT_SHUNT_OHMS);
+            buck_input_current = ApplyCalibration(BUCK_ADC_INPUT_CURRENT,
+                                                   buck_uncalibrated[BUCK_ADC_INPUT_CURRENT]);
             adc_input_current_valid = isfinite(buck_input_current) ? 1U : 0U;
+            if (adc_input_current_valid != 0U)
+                display_batch[BUCK_ADC_INPUT_CURRENT] = buck_input_current;
         }
         if (current_output_rail != 0U)
             adc_output_current_error_code |= BUCK_ADC_CURRENT_ERR_RAIL;
         else
         {
-            buck_output_current = (((float)current_sums[2] - (float)current_sums[3])
-                                   * raw_scale)
-                                  / (BUCK_ADC_CURRENT_AMP_GAIN * BUCK_ADC_CURRENT_SHUNT_OHMS);
+            adc_output_current_diff = ((float)current_sums[2] - (float)current_sums[3]) * raw_scale;
+            buck_uncalibrated[BUCK_ADC_OUTPUT_CURRENT] = adc_output_current_diff
+                / (BUCK_ADC_CURRENT_AMP_GAIN * BUCK_ADC_CURRENT_SHUNT_OHMS);
+            buck_output_current = ApplyCalibration(BUCK_ADC_OUTPUT_CURRENT,
+                                                    buck_uncalibrated[BUCK_ADC_OUTPUT_CURRENT]);
             adc_output_current_valid = isfinite(buck_output_current) ? 1U : 0U;
+            if (adc_output_current_valid != 0U)
+            {
+#if OPEN_CURRENT_SYNC
+                display_batch[BUCK_ADC_OUTPUT_CURRENT] = buck_output_current;
+#else
+                float trimmed = BUCK_ADC_AVERAGE_COUNT > 1U
+                    ? (float)(display_diff_sum[BUCK_ADC_OUTPUT_CURRENT] - display_diff_max[BUCK_ADC_OUTPUT_CURRENT])
+                        / (float)(BUCK_ADC_AVERAGE_COUNT - 1U)
+                    : (float)display_diff_sum[BUCK_ADC_OUTPUT_CURRENT];
+                display_batch[BUCK_ADC_OUTPUT_CURRENT] = ApplyCalibration(BUCK_ADC_OUTPUT_CURRENT,
+                    trimmed * batch_reference_voltage / (float)ADC_MAX_RAW
+                    / (BUCK_ADC_CURRENT_AMP_GAIN * BUCK_ADC_CURRENT_SHUNT_OHMS));
+#endif
+            }
         }
     }
     else
@@ -710,15 +1018,33 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
     {
         /* Keep sub-count information from the average. Integer raw Watch
          * values above are rounded for inspection only, not conversion. */
-        float scale = adc_reference_voltage / ((float)ADC_MAX_RAW * BUCK_ADC_AVERAGE_COUNT);
+        float scale = batch_reference_voltage / ((float)ADC_MAX_RAW * BUCK_ADC_AVERAGE_COUNT);
         adc_voltage_plus = (float)sums[2] * scale;
         adc_voltage_minus = (float)sums[3] * scale;
         adc_voltage_diff = ((float)sums[2] - (float)sums[3]) * scale;
-        buck_output_voltage = adc_voltage_diff * BUCK_ADC_OUTPUT_DIVIDER_RATIO;
+        buck_uncalibrated[BUCK_ADC_OUTPUT_VOLTAGE] = adc_voltage_diff * BUCK_ADC_OUTPUT_DIVIDER_RATIO;
+        buck_output_voltage = ApplyCalibration(BUCK_ADC_OUTPUT_VOLTAGE,
+                                               buck_uncalibrated[BUCK_ADC_OUTPUT_VOLTAGE]);
+        float output_trimmed = BUCK_ADC_AVERAGE_COUNT > 1U
+            ? (float)(display_diff_sum[BUCK_ADC_OUTPUT_VOLTAGE] - display_diff_max[BUCK_ADC_OUTPUT_VOLTAGE])
+                / (float)(BUCK_ADC_AVERAGE_COUNT - 1U)
+            : (float)display_diff_sum[BUCK_ADC_OUTPUT_VOLTAGE];
+        display_batch[BUCK_ADC_OUTPUT_VOLTAGE] = ApplyCalibration(BUCK_ADC_OUTPUT_VOLTAGE,
+            output_trimmed * batch_reference_voltage / (float)ADC_MAX_RAW
+            * BUCK_ADC_OUTPUT_DIVIDER_RATIO);
         adc_input_voltage_plus = (float)sums[0] * scale;
         adc_input_voltage_minus = (float)sums[1] * scale;
         adc_input_voltage_diff = ((float)sums[0] - (float)sums[1]) * scale;
-        buck_input_voltage = adc_input_voltage_diff * BUCK_ADC_INPUT_DIVIDER_RATIO;
+        buck_uncalibrated[BUCK_ADC_INPUT_VOLTAGE] = adc_input_voltage_diff * BUCK_ADC_INPUT_DIVIDER_RATIO;
+        buck_input_voltage = ApplyCalibration(BUCK_ADC_INPUT_VOLTAGE,
+                                              buck_uncalibrated[BUCK_ADC_INPUT_VOLTAGE]);
+        float input_trimmed = BUCK_ADC_AVERAGE_COUNT > 1U
+            ? (float)(display_diff_sum[BUCK_ADC_INPUT_VOLTAGE] - display_diff_max[BUCK_ADC_INPUT_VOLTAGE])
+                / (float)(BUCK_ADC_AVERAGE_COUNT - 1U)
+            : (float)display_diff_sum[BUCK_ADC_INPUT_VOLTAGE];
+        display_batch[BUCK_ADC_INPUT_VOLTAGE] = ApplyCalibration(BUCK_ADC_INPUT_VOLTAGE,
+            input_trimmed * batch_reference_voltage / (float)ADC_MAX_RAW
+            * BUCK_ADC_INPUT_DIVIDER_RATIO);
     }
     adc_input_sample_valid = adc_input_error_code == 0U ? 1U : 0U;
     adc_output_sample_valid = adc_output_error_code == 0U ? 1U : 0U;
@@ -728,6 +1054,7 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
         && (adc_output_error_code & ~BUCK_ADC_ERR_REFERENCE) == 0U;
     adc_error_code = adc_input_error_code | adc_output_error_code;
     adc_sample_valid = adc_error_code == 0U ? 1U : 0U;
+    AccumulateZeroCalibration();
     FinishInputDiagnosticBatch(HAL_OK, adc_error_code);
     return HAL_OK;
 }
@@ -812,13 +1139,13 @@ static uint32_t SignedEstimateUsable(uint32_t error)
 float BuckADC_GetInputVoltageForDisplay(void)
 {
     CheckVoltageFreshness();
-    return SignedEstimateUsable(adc_input_error_code) ? buck_input_voltage : NAN;
+    return SignedEstimateUsable(adc_input_error_code) ? display_batch[BUCK_ADC_INPUT_VOLTAGE] : NAN;
 }
 
 float BuckADC_GetOutputVoltageForDisplay(void)
 {
     CheckVoltageFreshness();
-    return SignedEstimateUsable(adc_output_error_code) ? buck_output_voltage : NAN;
+    return SignedEstimateUsable(adc_output_error_code) ? display_batch[BUCK_ADC_OUTPUT_VOLTAGE] : NAN;
 }
 
 static void CheckCurrentFreshness(void)
@@ -842,13 +1169,13 @@ static void CheckCurrentFreshness(void)
 float BuckADC_GetInputCurrentForDisplay(void)
 {
     CheckCurrentFreshness();
-    return adc_input_current_valid ? buck_input_current : NAN;
+    return adc_input_current_valid ? display_batch[BUCK_ADC_INPUT_CURRENT] : NAN;
 }
 
 float BuckADC_GetOutputCurrentForDisplay(void)
 {
     CheckCurrentFreshness();
-    return adc_output_current_valid ? buck_output_current : NAN;
+    return adc_output_current_valid ? display_batch[BUCK_ADC_OUTPUT_CURRENT] : NAN;
 }
 
 float BuckADC_GetOutputVoltageStartupEstimate(void)

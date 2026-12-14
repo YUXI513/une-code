@@ -46,6 +46,9 @@
 #ifndef BUCK_OPEN_LOOP_TEST
 #define BUCK_OPEN_LOOP_TEST 0
 #endif
+#ifndef BUCK_NO_CONTROL_NO_TRIGGER_PWM
+#define BUCK_NO_CONTROL_NO_TRIGGER_PWM 0
+#endif
 #if BUCK_OPEN_LOOP_TEST && ADC_ONLY_TEST
 #error "Open-loop PWM target requires ADC_ONLY_TEST=OFF"
 #endif
@@ -67,12 +70,15 @@ volatile HAL_StatusTypeDef adc_init_status;
 /* Display-only values; buck_input/output_voltage remain unsmoothed. */
 volatile float buck_input_voltage_display = NAN;
 volatile float buck_output_voltage_display = NAN;
+volatile float buck_input_current_display = NAN;
+volatile float buck_output_current_display = NAN;
+volatile BuckDisplayStats buck_signal_stats[BUCK_ADC_SIGNAL_COUNT];
 static BuckDisplayFilter input_display_filter;
 static BuckDisplayFilter output_display_filter;
 static BuckDisplayFilter input_current_display_filter;
 static BuckDisplayFilter output_current_display_filter;
-static BuckDisplayDigits input_display_digits;
-static BuckDisplayDigits output_display_digits;
+static BuckDisplayDeadzone input_voltage_deadzone, output_voltage_deadzone;
+static BuckDisplayDeadzone input_current_deadzone, output_current_deadzone;
 #if BUCK_OPEN_LOOP_TEST
 static uint32_t buck_open_loop_pwm_started;
 #endif
@@ -87,7 +93,7 @@ static void MX_GPIO_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-#if ADC_ONLY_TEST || BUCK_CONTROL_POWER_STAGE
+#if ADC_ONLY_TEST || BUCK_CONTROL_POWER_STAGE || BUCK_NO_CONTROL_NO_TRIGGER_PWM
 static void App_HoldPWMInactive(void)
 {
     GPIO_InitTypeDef gpio = {0};
@@ -120,20 +126,26 @@ static void App_SetMeasurementLine(uint8_t row, const char *label, float value,
                                    const char *unit, uint32_t estimate)
 {
     char line[48];
+    const uint32_t is_current = unit[0] == 'A' && unit[1] == '\0';
+    const uint32_t scale = is_current ? 1000U : 100U;
     if (isfinite(value))
     {
         /* newlib-nano is linked without float printf support. Convert to
-         * signed hundredths and format with integer specifiers instead. */
-        if (fabsf(value) <= 20000000.0f)
+         * scaled integers; current needs milliamps to inspect 1% error. */
+        if (fabsf(value) <= (float)INT32_MAX / (float)scale)
         {
-            int32_t hundredths = (int32_t)(value * 100.0f
-                                  + (value >= 0.0f ? 0.5f : -0.5f));
-            uint32_t magnitude = hundredths < 0
-                ? (uint32_t)(-hundredths) : (uint32_t)hundredths;
-            (void)snprintf(line, sizeof(line), "%s：%s%s%lu.%02lu%s", label,
-                           estimate ? "~" : "", hundredths < 0 ? "-" : "",
-                           (unsigned long)(magnitude / 100U),
-                           (unsigned long)(magnitude % 100U), unit);
+            int32_t rounded = (int32_t)lroundf(value * (float)scale);
+            uint32_t magnitude = rounded < 0 ? (uint32_t)(-rounded) : (uint32_t)rounded;
+            if (is_current)
+                (void)snprintf(line, sizeof(line), "%s：%s%s%lu.%03lu%s", label,
+                               estimate ? "~" : "", rounded < 0 ? "-" : "",
+                               (unsigned long)(magnitude / scale),
+                               (unsigned long)(magnitude % scale), unit);
+            else
+                (void)snprintf(line, sizeof(line), "%s：%s%s%lu.%02lu%s", label,
+                               estimate ? "~" : "", rounded < 0 ? "-" : "",
+                               (unsigned long)(magnitude / scale),
+                               (unsigned long)(magnitude % scale), unit);
         }
         else
         {
@@ -152,10 +164,10 @@ static void App_UpdateVoltageMonitor(void)
     float output = BuckADC_GetOutputVoltageForDisplay();
     uint32_t input_estimate = (adc_input_error_code & BUCK_ADC_ERR_REFERENCE) != 0U;
     uint32_t output_estimate = (adc_output_error_code & BUCK_ADC_ERR_REFERENCE) != 0U;
-    uint32_t input_source = input_estimate | ((adc_input_error_code & BUCK_ADC_ERR_NEGATIVE) ? 2U : 0U);
-    uint32_t output_source = output_estimate | ((adc_output_error_code & BUCK_ADC_ERR_NEGATIVE) ? 2U : 0U);
+    uint32_t input_source = input_estimate;
+    uint32_t output_source = output_estimate;
     uint32_t now = HAL_GetTick();
-    /* A sign anomaly must not be hidden by the old positive digit history. */
+    /* The display mean keeps signed samples across zero; fault flags stay raw. */
     float filtered_input = BuckDisplayFilter_Update(&input_display_filter, input, now, input_source);
     float filtered_output = BuckDisplayFilter_Update(&output_display_filter, output, now, output_source);
     float input_current = BuckADC_GetInputCurrentForDisplay();
@@ -167,11 +179,11 @@ static void App_UpdateVoltageMonitor(void)
     (void)BuckDisplayFilter_UpdateWithTau(&output_current_display_filter, output_current,
                                           now, current_source,
                                           BUCK_CURRENT_DISPLAY_FILTER_TAU_MS);
-    /* Invalidate digit history immediately, even between OLED refreshes. */
+    /* Invalidate display history immediately, even between OLED refreshes. */
     if (!isfinite(filtered_input))
-        buck_input_voltage_display = BuckDisplayDigits_Update(&input_display_digits, NAN, now, input_source);
+        buck_input_voltage_display = NAN;
     if (!isfinite(filtered_output))
-        buck_output_voltage_display = BuckDisplayDigits_Update(&output_display_digits, NAN, now, output_source);
+        buck_output_voltage_display = NAN;
 }
 
 static void App_UpdateVoltageDisplay(void)
@@ -182,8 +194,6 @@ static void App_UpdateVoltageDisplay(void)
     float output = BuckADC_GetOutputVoltageForDisplay();
     uint32_t input_estimate = (adc_input_error_code & BUCK_ADC_ERR_REFERENCE) != 0U;
     uint32_t output_estimate = (adc_output_error_code & BUCK_ADC_ERR_REFERENCE) != 0U;
-    uint32_t input_source = input_estimate | ((adc_input_error_code & BUCK_ADC_ERR_NEGATIVE) ? 2U : 0U);
-    uint32_t output_source = output_estimate | ((adc_output_error_code & BUCK_ADC_ERR_NEGATIVE) ? 2U : 0U);
     float input_current = BuckDisplayFilter_Get(&input_current_display_filter, HAL_GetTick());
     float output_current = BuckDisplayFilter_Get(&output_current_display_filter, HAL_GetTick());
     uint32_t current_estimate = (adc_error_code & BUCK_ADC_ERR_REFERENCE) != 0U;
@@ -192,10 +202,26 @@ static void App_UpdateVoltageDisplay(void)
     uint32_t now = HAL_GetTick();
     input = BuckDisplayFilter_Get(&input_display_filter, now);
     output = BuckDisplayFilter_Get(&output_display_filter, now);
-    input = BuckDisplayDigits_Update(&input_display_digits, input, now, input_source);
-    output = BuckDisplayDigits_Update(&output_display_digits, output, now, output_source);
+    input = BuckDisplayDeadzone_Apply(&input_voltage_deadzone, input,
+                                      BUCK_DISPLAY_VOLTAGE_ZERO_V, BUCK_DISPLAY_VOLTAGE_HYST_V);
+    output = BuckDisplayDeadzone_Apply(&output_voltage_deadzone, output,
+                                       BUCK_DISPLAY_VOLTAGE_ZERO_V, BUCK_DISPLAY_VOLTAGE_HYST_V);
+    input_current = BuckDisplayDeadzone_Apply(&input_current_deadzone, input_current,
+                                               BUCK_DISPLAY_CURRENT_ZERO_A, BUCK_DISPLAY_CURRENT_HYST_A);
+    output_current = BuckDisplayDeadzone_Apply(&output_current_deadzone, output_current,
+                                                BUCK_DISPLAY_CURRENT_ZERO_A, BUCK_DISPLAY_CURRENT_HYST_A);
+    if (isfinite(input)) input = roundf(input * 100.0f) * 0.01f;
+    if (isfinite(output)) output = roundf(output * 100.0f) * 0.01f;
+    if (isfinite(input_current)) input_current = roundf(input_current * 1000.0f) * 0.001f;
+    if (isfinite(output_current)) output_current = roundf(output_current * 1000.0f) * 0.001f;
     buck_input_voltage_display = input;
     buck_output_voltage_display = output;
+    buck_input_current_display = input_current;
+    buck_output_current_display = output_current;
+    buck_signal_stats[BUCK_ADC_INPUT_VOLTAGE] = BuckDisplayFilter_GetStats(&input_display_filter, now);
+    buck_signal_stats[BUCK_ADC_OUTPUT_VOLTAGE] = BuckDisplayFilter_GetStats(&output_display_filter, now);
+    buck_signal_stats[BUCK_ADC_INPUT_CURRENT] = BuckDisplayFilter_GetStats(&input_current_display_filter, now);
+    buck_signal_stats[BUCK_ADC_OUTPUT_CURRENT] = BuckDisplayFilter_GetStats(&output_current_display_filter, now);
     App_SetMeasurementLine(0U, "输入电压", input, "V", input_estimate);
     App_SetMeasurementLine(1U, "输入电流", input_current, "A", current_estimate);
     OLED_SetTextLine(2U, "");
@@ -377,7 +403,7 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
-#if ADC_ONLY_TEST || BUCK_CONTROL_POWER_STAGE
+#if ADC_ONLY_TEST || BUCK_CONTROL_POWER_STAGE || BUCK_NO_CONTROL_NO_TRIGGER_PWM
   App_HoldPWMInactive();
 #endif
   /* USER CODE END Init */
@@ -393,6 +419,13 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   /* USER CODE BEGIN 2 */
+#if BUCK_NO_CONTROL_NO_TRIGGER_PWM
+  /* Standalone PWM-only image: no ADC, PID, sampling trigger or run command. */
+  BuckPWM_Init();
+  if (BuckPWM_SetDuty(0.5f) != 0U)
+    BuckPWM_Start();
+  while (1) { }
+#else
 #if !ADC_ONLY_TEST
   BuckPWM_Init();
 #endif
@@ -462,6 +495,7 @@ int main(void)
     if ((uint32_t)(HAL_GetTick() - sample_tick) < BUCK_ADC_UPDATE_MS - 3U)
       OLED_Process();
   }
+#endif /* BUCK_NO_CONTROL_NO_TRIGGER_PWM */
   /* USER CODE END 3 */
 }
 

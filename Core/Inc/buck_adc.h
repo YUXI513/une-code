@@ -38,7 +38,27 @@
 #define BUCK_ADC_INPUT_DIVIDER_RATIO  40.0f
 #define BUCK_ADC_OUTPUT_DIVIDER_RATIO 40.0f
 #define BUCK_ADC_UPDATE_MS            10U
-#define BUCK_ADC_AVERAGE_COUNT        16U
+#ifndef BUCK_ADC_VOLTAGE_SAMPLE_TIME
+#define BUCK_ADC_VOLTAGE_SAMPLE_TIME  ADC_SAMPLETIME_6CYCLES_5
+#endif
+#ifndef BUCK_ADC_CURRENT_SAMPLE_TIME
+#define BUCK_ADC_CURRENT_SAMPLE_TIME  ADC_SAMPLETIME_47CYCLES_5
+#endif
+/* 0, 16 or 64. Oversampling comparison is ADC-only: the 11-rank scan does
+ * not fit the existing 20 kHz PWM quiet window when hardware OSR is on. */
+#ifndef BUCK_ADC_OVERSAMPLE_RATIO
+#define BUCK_ADC_OVERSAMPLE_RATIO     0U
+#endif
+#if BUCK_ADC_OVERSAMPLE_RATIO != 0U && BUCK_ADC_OVERSAMPLE_RATIO != 16U && BUCK_ADC_OVERSAMPLE_RATIO != 64U
+#error "BUCK_ADC_OVERSAMPLE_RATIO must be 0, 16 or 64"
+#endif
+#if BUCK_ADC_OVERSAMPLE_RATIO != 0U && defined(ADC_ONLY_TEST) && !ADC_ONLY_TEST
+#error "Hardware oversampling exceeds the existing PWM quiet window; use ADC_ONLY_TEST"
+#endif
+#if defined(ADC_ONLY_TEST) && !ADC_ONLY_TEST && BUCK_ADC_VOLTAGE_SAMPLE_TIME != ADC_SAMPLETIME_6CYCLES_5
+#error "47.5/92.5-cycle voltage comparison requires ADC_ONLY_TEST (PWM off)"
+#endif
+#define BUCK_ADC_AVERAGE_COUNT        (BUCK_ADC_OVERSAMPLE_RATIO == 0U ? 16U : 1U)
 #define BUCK_ADC_CURRENT_SHUNT_OHMS   0.020f /* Assumed 20 mOhm shunt. */
 #define BUCK_ADC_CURRENT_AMP_GAIN      8.0f
 
@@ -92,6 +112,7 @@ extern volatile uint32_t adc_clock_hz, adc_vrefbuf_csr;
 extern volatile uint32_t adc_vrefbuf_ready, adc_vrefbuf_startup_status;
 extern volatile uint32_t adc_vrefbuf_fault_csr;
 extern volatile float adc_reference_voltage, adc_vdda_voltage;
+extern volatile uint32_t adc_vrefint_raw, adc_vrefint_factory_raw, adc_reference_measured_valid;
 extern volatile uint32_t adc_reference_confirmed, adc_reference_hardware_confirmed;
 /* AMC1200 differential outputs sampled by ADC2:
  * input I+/I- = PB11/ADC2_IN14 and PA5/ADC2_IN13;
@@ -103,6 +124,25 @@ extern volatile uint32_t adc_input_current_valid, adc_output_current_valid;
 extern volatile uint32_t adc_input_current_error_code, adc_output_current_error_code;
 extern volatile uint32_t adc_current_sample_ms;
 extern volatile float buck_input_current, buck_output_current;
+extern volatile float adc_input_current_diff, adc_output_current_diff;
+/* Raw theoretical units before user calibration; all four channels are independent. */
+typedef enum {
+    BUCK_ADC_INPUT_VOLTAGE = 0, BUCK_ADC_OUTPUT_VOLTAGE,
+    BUCK_ADC_INPUT_CURRENT, BUCK_ADC_OUTPUT_CURRENT,
+    BUCK_ADC_SIGNAL_COUNT
+} BuckADCSignal;
+typedef struct { float gain, offset; } BuckADCCalibration;
+extern volatile float buck_uncalibrated[BUCK_ADC_SIGNAL_COUNT];
+extern volatile BuckADCCalibration buck_calibration[BUCK_ADC_SIGNAL_COUNT];
+extern volatile uint32_t buck_zero_calibration_pending, buck_zero_calibration_samples;
+/* Must be called explicitly after the user confirms all four measured inputs
+ * are physically zero. No boot-time or automatic zero calibration occurs. */
+HAL_StatusTypeDef BuckADC_StartZeroCalibration(uint32_t user_confirmed_zero);
+/* Pairs are theoretical uncalibrated units and independently measured units.
+ * At least two distinct points; uses least-squares linear regression. */
+HAL_StatusTypeDef BuckADC_SetCalibrationPoints(BuckADCSignal signal,
+                                               const float *raw, const float *actual,
+                                               uint32_t count);
 
 typedef struct {
     uint32_t minimum, maximum, zero_count, full_count, samples;
