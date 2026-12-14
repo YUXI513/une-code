@@ -151,10 +151,19 @@ void BuckPWM_Init(void)
     }
     buck_pwm_period_ticks = period_ticks;
     buck_pwm_dead_ticks = BuckPWM_DecodeDeadTime(dead_time_code);
-    buck_pwm_adc_sequence_ticks =
-        (BUCK_ADC_SEQUENCE_CYCLES_X2 * timer_clock + 2U * adc_clock - 1U)
-        / (2U * adc_clock)
-        + timer_clock / 166667U; /* 6 us for per-rank polling gaps */
+    /* 418 * 168 MHz exceeds uint32_t. Round both time budgets up
+     * before placing the ADC sequence in the quiet window. */
+    const uint64_t twice_adc_clock = 2ULL * adc_clock;
+    const uint64_t scan_ticks =
+        ((uint64_t)BUCK_ADC_SEQUENCE_CYCLES_X2 * timer_clock + twice_adc_clock - 1ULL)
+        / twice_adc_clock;
+    const uint64_t polling_ticks = (6ULL * timer_clock + 999999ULL) / 1000000ULL;
+    if (scan_ticks + polling_ticks >= period_ticks)
+    {
+        Error_Handler();
+        return;
+    }
+    buck_pwm_adc_sequence_ticks = (uint32_t)(scan_ticks + polling_ticks);
     buck_pwm_adc_guard_ticks = timer_clock / 1000000U; /* 1 us on each side */
     adc_trigger_tick = BuckPWM_ComputeADCTriggerTick(period_ticks / 2U);
     if (adc_trigger_tick == 0U)
