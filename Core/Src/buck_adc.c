@@ -776,6 +776,56 @@ static HAL_StatusTypeDef ReadCurrentEdge(uint32_t output_channel, uint32_t edge[
     return status;
 }
 
+#if BUCK_PHASE_PROBE
+volatile float adc_input_low_phase_diff = NAN;
+volatile float adc_output_low_phase_diff = NAN;
+
+/* CH4 is preloaded. Wait for a natural wrap, never force a TIM1 update. */
+static int WaitForPhaseLatch(void)
+{
+    uint32_t start = HAL_GetTick(), previous = TIM1->CNT;
+    do {
+        uint32_t now = TIM1->CNT;
+        if (now < previous) return 1;
+        previous = now;
+    } while (HAL_GetTick() - start < ADC_POLL_TIMEOUT_MS);
+    return 0;
+}
+
+static float ProbeLowPhase(float reference)
+{
+    uint32_t period = TIM1->ARR + 1U, high = TIM1->CCR4;
+    if (TIM1->CCR3 * 2U != period || !high || high >= period / 2U ||
+        !(TIM1->CR1 & TIM_CR1_CEN) || !(TIM1->CCMR2 & TIM_CCMR2_OC4PE))
+        return NAN;
+
+    /* Only move the internal ADC event. Never write the CH3/CH3N duty.
+     * Match the alternating ADC2 channel history of ReadCurrentPair. */
+    TIM1->CCR4 = high + period / 2U;
+    uint32_t reason = 0U, edge[3];
+    int32_t sum = 0, out_sum = 0;
+    int out_ok = 1;
+    int ok = WaitForPhaseLatch();
+    for (uint32_t i = 0; ok && i < 8U; ++i)
+    {
+        uint32_t minus = (i ^ (i >> 1)) & 1U;
+        if (ReadCurrentEdge(11U + minus, edge, &reason) != HAL_OK ||
+            !edge[0] || !edge[1] || edge[0] >= ADC_MAX_RAW || edge[1] >= ADC_MAX_RAW)
+            ok = 0;
+        else
+        {
+            sum += (int32_t)edge[0] - (int32_t)edge[1];
+            if (!edge[2] || edge[2] >= ADC_MAX_RAW) out_ok = 0;
+            out_sum += minus ? -(int32_t)edge[2] : (int32_t)edge[2];
+        }
+    }
+    TIM1->CCR4 = high;
+    if (!WaitForPhaseLatch() || !ok) return NAN;
+    if (out_ok) adc_output_low_phase_diff = (float)out_sum * reference / (4.0f * ADC_MAX_RAW);
+    return (float)sum * reference / (8.0f * ADC_MAX_RAW);
+}
+#endif
+
 static HAL_StatusTypeDef ReadCurrentPair(uint32_t sample, uint32_t values[4],
                                          uint32_t *reason, uint32_t *input_rail)
 {
@@ -865,6 +915,10 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
     BeginInputDiagnosticBatch();
     adc_raw_valid = 0U;
     InvalidateVoltages();
+#if OPEN_CURRENT_SYNC && BUCK_PHASE_PROBE
+    adc_input_low_phase_diff = NAN;
+    adc_output_low_phase_diff = NAN;
+#endif
     adc_error_code = ReferenceValid() ? 0U : BUCK_ADC_ERR_REFERENCE;
     adc_input_error_code = adc_error_code;
     adc_output_error_code = adc_error_code;
@@ -1064,6 +1118,20 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
         adc_input_current_error_code |= current_read_error;
         adc_output_current_error_code |= current_read_error;
     }
+#if OPEN_CURRENT_SYNC && BUCK_PHASE_PROBE
+    if (adc_pwm_synchronized && adc_input_current_valid && adc_current_initialized)
+    {
+        adc_input_low_phase_diff = ProbeLowPhase(batch_reference_voltage);
+        /* Equal phase weights at D=0.5. Keep original feedback and CH24..29.
+         * A missing phase invalidates the display sample, never mix estimators. */
+        const float scale = 0.5f / (BUCK_ADC_CURRENT_AMP_GAIN * BUCK_ADC_CURRENT_SHUNT_OHMS);
+        display_batch[BUCK_ADC_INPUT_CURRENT] = ApplyCalibration(BUCK_ADC_INPUT_CURRENT,
+            (adc_input_current_diff + adc_input_low_phase_diff) * scale);
+        if (adc_output_current_valid)
+            display_batch[BUCK_ADC_OUTPUT_CURRENT] = ApplyCalibration(BUCK_ADC_OUTPUT_CURRENT,
+                (adc_output_current_diff + adc_output_low_phase_diff) * scale);
+    }
+#endif
     adc_last_sample_ms = HAL_GetTick();
     ++adc_update_count;
     adc_last_hal_status = HAL_OK;

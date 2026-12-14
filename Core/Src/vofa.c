@@ -141,9 +141,18 @@ void VOFA_Process(void)
         if (!VOFA_AppendFloat(&length, &fields, calibrated[index], 1000.0f, NULL)) return;
     for (uint32_t index = 0U; index < BUCK_ADC_SIGNAL_COUNT; ++index)
     {
+        float peak = buck_signal_stats[index].peak_to_peak;
+#if BUCK_OPEN_LOOP_TEST && BUCK_PHASE_PROBE
+        /* Bridge requires exactly 46 fields. CH20/21 high, CH38/41 low (V).
+         * -9 V is outside the ADC range and marks an invalid pair. */
+        if (index == BUCK_ADC_INPUT_CURRENT)
+            peak = valid[0] && isfinite(adc_input_low_phase_diff) ? adc_input_low_phase_diff : -9.0f;
+        if (index == BUCK_ADC_OUTPUT_CURRENT)
+            peak = valid[1] && isfinite(adc_output_low_phase_diff) ? adc_output_low_phase_diff : -9.0f;
+#endif
         if (!VOFA_AppendFloat(&length, &fields, buck_signal_stats[index].mean, 1000.0f, NULL)
             || !VOFA_AppendFloat(&length, &fields, buck_signal_stats[index].standard_deviation, 1000.0f, NULL)
-            || !VOFA_AppendFloat(&length, &fields, buck_signal_stats[index].peak_to_peak, 1000.0f, NULL)) return;
+            || !VOFA_AppendFloat(&length, &fields, peak, 1000.0f, NULL)) return;
     }
     const float shown[4] = {
         buck_input_voltage_display, buck_output_voltage_display,

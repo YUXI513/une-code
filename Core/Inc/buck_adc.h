@@ -4,6 +4,15 @@
 #include "stm32g4xx_hal.h"
 #include "buck_timing.h"
 
+/* Set to 0 to restore single-phase display and CH38/41 peak-to-peak. */
+#ifndef BUCK_PHASE_PROBE
+#define BUCK_PHASE_PROBE BUCK_OPEN_LOOP_TEST
+#endif
+#if BUCK_PHASE_PROBE && BUCK_OPEN_LOOP_TEST
+extern volatile float adc_input_low_phase_diff;
+extern volatile float adc_output_low_phase_diff;
+#endif
+
 /* No jumper: bench-test the INTERNAL 2.5 V reference; default PWM is OFF.
  * The actual Cref+ capacitor is unknown (schematic: 2.2 uF, outside the
  * datasheet's 0.5..1.5 uF load range, which also requires 100 nF low ESR).
