@@ -58,34 +58,10 @@ volatile float buck_input_current = NAN, buck_output_current = NAN;
 static float display_batch[BUCK_ADC_SIGNAL_COUNT] = {NAN, NAN, NAN, NAN};
 volatile float adc_input_current_diff = NAN, adc_output_current_diff = NAN;
 volatile float buck_uncalibrated[BUCK_ADC_SIGNAL_COUNT] = {NAN, NAN, NAN, NAN};
-/* Open-loop Iin, D=0.5, 2026-12-14. CH24 zero from two 300-frame
- * means (0.00715933 and 0.00681733 A). Fit gain through this zero.
- * CH24 (A): 0.17029967 0.211498 0.253091
- * Supply (A): 0.172    0.215    0.259
- * Higher currents have not been validated. */
-#if defined(BUCK_OPEN_LOOP_TEST) && BUCK_OPEN_LOOP_TEST
-#define BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN 1.05221084f
-#define BUCK_ADC_INPUT_CURRENT_ZERO_A  0.00698833f
-#define BUCK_ADC_OUTPUT_CURRENT_ZERO_A 0.005552f
-#if BUCK_PHASE_PROBE
-/* D=0.5, 28 V. Equal-weight fit of (CH20 + CH38) / 0.32 (A)
- * to supply readings. CH24/28 use only one phase, so keep their fit.
- * Raw: 0.20204792 0.40126042 0.67721250 0.78066042 1.08836979
- * Ref: 0.206      0.405      0.683      0.787      1.103 */
-static const BuckADCCalibration input_display_cal = {
-    .gain = 1.01145774f, .offset = -0.000327557f
-};
-#endif
-#else
-#define BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN 1.0f
-#define BUCK_ADC_INPUT_CURRENT_ZERO_A  0.0f
-#define BUCK_ADC_OUTPUT_CURRENT_ZERO_A 0.0f
-#endif
+/* Start with theoretical conversions only. No stored bench corrections. */
 volatile BuckADCCalibration buck_calibration[BUCK_ADC_SIGNAL_COUNT] = {
     {1.0f, 0.0f}, {1.0f, 0.0f},
-    {BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN,
-     -BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN * BUCK_ADC_INPUT_CURRENT_ZERO_A},
-    {1.0f, -BUCK_ADC_OUTPUT_CURRENT_ZERO_A}
+    {1.0f, 0.0f}, {1.0f, 0.0f}
 };
 volatile uint32_t buck_zero_calibration_pending, buck_zero_calibration_samples;
 static double zero_sums[BUCK_ADC_SIGNAL_COUNT];
@@ -1135,8 +1111,8 @@ HAL_StatusTypeDef BuckADC_ReadVoltage(void)
          * A missing phase invalidates the display sample, never mix estimators. */
         const float scale = 0.5f / (BUCK_ADC_CURRENT_AMP_GAIN * BUCK_ADC_CURRENT_SHUNT_OHMS);
         const float input_mean = (adc_input_current_diff + adc_input_low_phase_diff) * scale;
-        display_batch[BUCK_ADC_INPUT_CURRENT] =
-            input_display_cal.gain * input_mean + input_display_cal.offset;
+        display_batch[BUCK_ADC_INPUT_CURRENT] = ApplyCalibration(BUCK_ADC_INPUT_CURRENT,
+                                                                  input_mean);
         if (adc_output_current_valid)
             display_batch[BUCK_ADC_OUTPUT_CURRENT] = ApplyCalibration(BUCK_ADC_OUTPUT_CURRENT,
                 (adc_output_current_diff + adc_output_low_phase_diff) * scale);
