@@ -68,12 +68,14 @@ volatile float buck_uncalibrated[BUCK_ADC_SIGNAL_COUNT] = {NAN, NAN, NAN, NAN};
 #define BUCK_ADC_INPUT_CURRENT_ZERO_A  0.00698833f
 #define BUCK_ADC_OUTPUT_CURRENT_ZERO_A 0.005552f
 #if BUCK_PHASE_PROBE
-/* D=0.5, 28 V. Equal-weight fit of (CH20 + CH38) / 0.32 (A)
- * to supply readings. CH24/28 use only one phase, so keep their fit.
- * Raw: 0.20204792 0.40126042 0.67721250 0.78066042 1.08836979
- * Ref: 0.206      0.405      0.683      0.787      1.103 */
+/* D=0.5 display only. Mean zero of two 300-frame runs before/after reset.
+ * Fit gain through zero after subtracting the bias from (CH20 + CH38) / 0.32.
+ * Raw: 0.19128125 0.33138750 0.41839583 0.62007292 0.80533958 0.91064792 1.05760833 1.44977083
+ * Ref: 0.181      0.306      0.401      0.606      0.796      0.895      1.027      1.411 A */
+#define INPUT_DISPLAY_ZERO_A 0.013785417f
+#define INPUT_DISPLAY_GAIN   0.98927094f
 static const BuckADCCalibration input_display_cal = {
-    .gain = 1.01145774f, .offset = -0.000327557f
+    .gain = INPUT_DISPLAY_GAIN, .offset = -INPUT_DISPLAY_GAIN * INPUT_DISPLAY_ZERO_A
 };
 #endif
 #else
