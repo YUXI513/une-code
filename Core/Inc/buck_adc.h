@@ -128,13 +128,14 @@ extern volatile uint32_t adc_reference_confirmed, adc_reference_hardware_confirm
 /* AMC1200 differential outputs sampled by ADC2:
  * input I+/I- = PB11/ADC2_IN14 and PA5/ADC2_IN13;
  * output I+/I- = PC5/ADC2_IN11 and PB2/ADC2_IN12.
- * Assumed 20 mOhm shunts and AMC1200 gain 8. These values are display-only
- * and are never used by the voltage PID or its fault logic. */
+ * Assumed 20 mOhm shunts and AMC1200 gain 8. The voltage PID does not
+ * consume these values. 2015_A regulates the calibrated output current. */
 extern volatile uint32_t adc_current_raw[4]; /* IN+, IN-, OUT+, OUT-. */
 extern volatile uint32_t adc_input_current_valid, adc_output_current_valid;
 extern volatile uint32_t adc_input_current_error_code, adc_output_current_error_code;
 extern volatile uint32_t adc_current_sample_ms;
 extern volatile float buck_input_current, buck_output_current;
+#define BUCK_ADC_OUTPUT_CURRENT_BASE_ZERO_A 0.005552f
 extern volatile float adc_input_current_diff, adc_output_current_diff;
 /* Raw theoretical units before user calibration; all four channels are independent. */
 typedef enum {

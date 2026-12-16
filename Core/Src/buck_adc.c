@@ -66,14 +66,16 @@ volatile float buck_uncalibrated[BUCK_ADC_SIGNAL_COUNT] = {NAN, NAN, NAN, NAN};
 #if defined(BUCK_OPEN_LOOP_TEST) && BUCK_OPEN_LOOP_TEST
 #define BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN 1.05221084f
 #define BUCK_ADC_INPUT_CURRENT_ZERO_A  0.00698833f
-#define BUCK_ADC_OUTPUT_CURRENT_ZERO_A 0.005552f
-#if BUCK_PHASE_PROBE
-/* D=0.5 display only. Mean zero of two 300-frame runs before/after reset.
+#define BUCK_ADC_OUTPUT_CURRENT_ZERO_A BUCK_ADC_OUTPUT_CURRENT_BASE_ZERO_A
+#if BUCK_PHASE_PROBE || CHARGE_2015
+/* D=0.5 input display fit. Mean zero of two 300-frame runs before/after reset.
  * Fit gain through zero after subtracting the bias from (CH20 + CH38) / 0.32.
  * Raw: 0.19128125 0.33138750 0.41839583 0.62007292 0.80533958 0.91064792 1.05760833 1.44977083
  * Ref: 0.181      0.306      0.401      0.606      0.796      0.895      1.027      1.411 A */
 #define INPUT_DISPLAY_ZERO_A 0.013785417f
 #define INPUT_DISPLAY_GAIN   0.98927094f
+#endif
+#if BUCK_PHASE_PROBE
 static const BuckADCCalibration input_display_cal = {
     .gain = INPUT_DISPLAY_GAIN, .offset = -INPUT_DISPLAY_GAIN * INPUT_DISPLAY_ZERO_A
 };
@@ -87,7 +89,12 @@ volatile BuckADCCalibration buck_calibration[BUCK_ADC_SIGNAL_COUNT] = {
     {1.0f, 0.0f}, {1.0f, 0.0f},
     {BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN,
      -BUCK_ADC_INPUT_CURRENT_INITIAL_GAIN * BUCK_ADC_INPUT_CURRENT_ZERO_A},
+#if CHARGE_2015
+    /* Provisional I1 only. The I1 fit, when supplied, replaces both terms. */
+    {INPUT_DISPLAY_GAIN, -INPUT_DISPLAY_GAIN * INPUT_DISPLAY_ZERO_A}
+#else
     {1.0f, -BUCK_ADC_OUTPUT_CURRENT_ZERO_A}
+#endif
 };
 volatile uint32_t buck_zero_calibration_pending, buck_zero_calibration_samples;
 static double zero_sums[BUCK_ADC_SIGNAL_COUNT];

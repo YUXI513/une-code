@@ -1,9 +1,30 @@
 #include "charge_loop.h"
+#include "charge_keys.h"
 #include <assert.h>
 #include <stdio.h>
 
 int main(void)
 {
+    ChargeKeys keys = {0};
+    /* Boot held, release, press too early, then hold across READY. */
+    assert(!ChargeKeyEvent(&keys, KEY_RUN, 0, 0, 0));
+    assert(!ChargeKeyEvent(&keys, KEY_RUN, 1200, 1, 0));
+    assert(!ChargeKeyEvent(&keys, 0, 1300, 0, 0));
+    assert(!ChargeKeyEvent(&keys, 0, 1330, 0, 0));
+    assert(!ChargeKeyEvent(&keys, KEY_RUN, 1400, 0, 0));
+    assert(!ChargeKeyEvent(&keys, KEY_RUN, 2500, 1, 0));
+    assert(!ChargeKeyEvent(&keys, 0, 2600, 1, 0));
+    assert(!ChargeKeyEvent(&keys, 0, 2630, 1, 0));
+    assert(!ChargeKeyEvent(&keys, KEY_RUN, 2700, 1, 0));
+    assert(!ChargeKeyEvent(&keys, KEY_RUN, 3699, 1, 0));
+    assert(ChargeKeyEvent(&keys, KEY_RUN, 3700, 1, 0) == KEY_RUN);
+    assert(!ChargeKeyEvent(&keys, KEY_RUN, 3710, 0, 1));
+    assert(!ChargeKeyEvent(&keys, 0, 3800, 0, 1));
+    assert(!ChargeKeyEvent(&keys, 0, 3830, 0, 1));
+    assert(!ChargeKeyEvent(&keys, KEY_PLUS, 3900, 0, 1));
+    assert(ChargeKeyEvent(&keys, KEY_PLUS, 3930, 0, 1) == KEY_PLUS);
+    assert(!ChargeKeyEvent(&keys, KEY_PLUS, 4000, 0, 1));
+    assert(ChargeKeyEvent(&keys, KEY_RUN | KEY_PLUS, 4010, 0, 1) == KEY_RUN);
     assert(ChargeCheck(30, 23.99f, 2, 20) == CC_RUN);
     assert(ChargeCheck(30, 24, 2, 20) == CC_OV);
     assert(ChargeCheck(30, 24.1f, 2, 20) == CC_OV);

@@ -137,7 +137,13 @@ void VOFA_Process(void)
         return;
     vofa_next_tick = now + VOFA_PERIOD_MS;
 
+    /* An armed command receiver keeps RxState BUSY_RX continuously.
+     * Only the TX state owns vofa_tx_buffer. */
+#if CHARGE_2015
+    if (vofa_uart.gState != HAL_UART_STATE_READY)
+#else
     if (HAL_UART_GetState(&vofa_uart) != HAL_UART_STATE_READY)
+#endif
         return;
 
     size_t length = 0U;

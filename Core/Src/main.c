@@ -436,6 +436,9 @@ int main(void)
   OLED_Init();
   VOFA_Init();
   adc_init_status = BuckADC_Init();
+#if CHARGE_2015
+  Charge2015_Init();
+#endif
   if (adc_init_status == HAL_OK) (void)BuckADC_ReadVoltage();
 #if !BUCK_OPEN_LOOP_TEST
   BuckControl_Init();

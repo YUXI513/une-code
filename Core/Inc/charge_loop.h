@@ -6,7 +6,7 @@
  * 24 V is the contest terminal trip, not a lithium pack charge limit. */
 typedef enum {
     CC_IDLE, CC_RUN, CC_ADC, CC_OV, CC_OC, CC_REVERSE, CC_BUS,
-    CC_PWM, CC_TIMEOUT, CC_RANGE, CC_NO_CURRENT, CC_LIMIT
+    CC_PWM, CC_TIMEOUT, CC_RANGE, CC_NO_CURRENT, CC_LIMIT, CC_CAL
 } ChargeState;
 typedef struct {
     float demand, volts, previous_error, duty;
