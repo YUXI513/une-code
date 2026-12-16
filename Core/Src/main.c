@@ -127,16 +127,16 @@ static void App_SetMeasurementLine(uint8_t row, const char *label, float value,
 {
     char line[48];
     const uint32_t is_current = unit[0] == 'A' && unit[1] == '\0';
-    const uint32_t scale = is_current ? 1000U : 100U;
+    const uint32_t show_milliamps = is_current && fabsf(value) < 1.0f;
+    const uint32_t scale = show_milliamps ? 1000U : 100U;
     if (isfinite(value))
     {
-        /* newlib-nano is linked without float printf support. Convert to
-         * scaled integers; current needs milliamps to inspect 1% error. */
-        if (fabsf(value) <= (float)INT32_MAX / (float)scale)
+        /* Round once at the OLED precision. newlib-nano has no float printf. */
+        if (fabsf(value) < (float)INT32_MAX / (float)scale)
         {
             int32_t rounded = (int32_t)lroundf(value * (float)scale);
             uint32_t magnitude = rounded < 0 ? (uint32_t)(-rounded) : (uint32_t)rounded;
-            if (is_current)
+            if (show_milliamps)
                 (void)snprintf(line, sizeof(line), "%s：%s%s%lu.%03lu%s", label,
                                estimate ? "~" : "", rounded < 0 ? "-" : "",
                                (unsigned long)(magnitude / scale),
@@ -212,12 +212,11 @@ static void App_UpdateVoltageDisplay(void)
                                                 BUCK_DISPLAY_CURRENT_ZERO_A, BUCK_DISPLAY_CURRENT_HYST_A);
     if (isfinite(input)) input = roundf(input * 100.0f) * 0.01f;
     if (isfinite(output)) output = roundf(output * 100.0f) * 0.01f;
-    if (isfinite(input_current)) input_current = roundf(input_current * 1000.0f) * 0.001f;
-    if (isfinite(output_current)) output_current = roundf(output_current * 1000.0f) * 0.001f;
     buck_input_voltage_display = input;
     buck_output_voltage_display = output;
-    buck_input_current_display = input_current;
-    buck_output_current_display = output_current;
+    /* Keep VOFA CH44/45 at 1 mA resolution independently of OLED digits. */
+    buck_input_current_display = roundf(input_current * 1000.0f) * 0.001f;
+    buck_output_current_display = roundf(output_current * 1000.0f) * 0.001f;
     buck_signal_stats[BUCK_ADC_INPUT_VOLTAGE] = BuckDisplayFilter_GetStats(&input_display_filter, now);
     buck_signal_stats[BUCK_ADC_OUTPUT_VOLTAGE] = BuckDisplayFilter_GetStats(&output_display_filter, now);
     buck_signal_stats[BUCK_ADC_INPUT_CURRENT] = BuckDisplayFilter_GetStats(&input_current_display_filter, now);
