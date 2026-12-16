@@ -125,6 +125,14 @@ target_compile_definitions(DEMO_OPEN_LOOP PRIVATE
 target_link_libraries(DEMO_OPEN_LOOP PRIVATE stm32cubemx STM32_Drivers ${TOOLCHAIN_LINK_LIBRARIES})
 target_link_options(DEMO_OPEN_LOOP PRIVATE "-Wl,-Map=DEMO_OPEN_LOOP.map")
 
+# Use the monitor's ADC pairs without its fixed 50% second-phase probe.
+add_executable(2015_A EXCLUDE_FROM_ALL ${DEMO_Application_Sources} Core/Src/charge_2015.c)
+target_compile_definitions(2015_A PRIVATE
+    ADC_ONLY_TEST=0 BUCK_OPEN_LOOP_TEST=1 BUCK_CONTROL_POWER_STAGE=0
+    BUCK_CONTROL_NOMINAL_BENCH=1 BUCK_PHASE_PROBE=0 CHARGE_2015=1)
+target_link_libraries(2015_A PRIVATE stm32cubemx STM32_Drivers ${TOOLCHAIN_LINK_LIBRARIES})
+target_link_options(2015_A PRIVATE "-Wl,-Map=2015_A.map")
+
 # ADC-only comparison images: PWM remains off. The open-loop/PID targets keep
 # their 6.5-cycle ADC1 quiet-window timing and never enable hardware OSR.
 function(add_adc_comparison target sample_time oversample_ratio)

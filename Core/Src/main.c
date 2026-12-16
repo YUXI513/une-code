@@ -28,6 +28,9 @@
 #include "buck_voltage_display.h"
 #include "buck_control.h"
 #include "vofa.h"
+#if CHARGE_2015
+#include "charge_2015.h"
+#endif
 #include <math.h>
 #include <stdio.h>
 /* USER CODE END Includes */
@@ -79,7 +82,7 @@ static BuckDisplayFilter input_current_display_filter;
 static BuckDisplayFilter output_current_display_filter;
 static BuckDisplayDeadzone input_voltage_deadzone, output_voltage_deadzone;
 static BuckDisplayDeadzone input_current_deadzone, output_current_deadzone;
-#if BUCK_OPEN_LOOP_TEST
+#if BUCK_OPEN_LOOP_TEST && !CHARGE_2015
 static uint32_t buck_open_loop_pwm_started;
 #endif
 /* USER CODE END PV */
@@ -302,7 +305,9 @@ static void App_UpdateVoltageDisplay(void)
         OLED_SetTextLine(6U, line);
     }
 #endif
-#if ADC_ONLY_TEST || BUCK_CONTROL_POWER_STAGE
+#if CHARGE_2015
+    Charge2015_Display();
+#elif ADC_ONLY_TEST || BUCK_CONTROL_POWER_STAGE
     OLED_SetTextLine(7U, BuckControl_StateText());
 #elif BUCK_OPEN_LOOP_TEST
     OLED_SetTextLine(7U, buck_open_loop_pwm_started != 0U
@@ -437,7 +442,9 @@ int main(void)
 #endif
   App_UpdateVoltageMonitor();
   App_UpdateVoltageDisplay();
-#if BUCK_OPEN_LOOP_TEST
+#if CHARGE_2015
+  /* Only a deliberate start command may enable this image. */
+#elif BUCK_OPEN_LOOP_TEST
   if (adc_init_status == HAL_OK && adc_raw_valid != 0U
       && BuckPWM_SetDuty(0.5f) != 0U)
   {
@@ -472,7 +479,11 @@ int main(void)
       uint32_t periods = elapsed / BUCK_ADC_UPDATE_MS;
       adc_schedule_missed += periods - 1U;
       sample_tick += periods * BUCK_ADC_UPDATE_MS;
+#if CHARGE_2015
+      Charge2015_Update(adc_init_status == HAL_OK && BuckADC_ReadVoltage() == HAL_OK);
+#else
       if (adc_init_status == HAL_OK) (void)BuckADC_ReadVoltage();
+#endif
 #if !BUCK_OPEN_LOOP_TEST
       BuckControl_Process(HAL_GetTick());
 #endif

@@ -640,6 +640,17 @@ HAL_StatusTypeDef BuckADC_Init(void)
     return HAL_OK;
 }
 
+#if CHARGE_2015
+void BuckADC_EndChargeSync(void)
+{
+    /* Called between completed batches only, after disabling TIM1. */
+    if (!adc_pwm_synchronized) return;
+    CLEAR_BIT(ADC1->CFGR, ADC_CFGR_EXTEN_Msk | ADC_CFGR_EXTSEL_Msk);
+    CLEAR_BIT(ADC2->CFGR, ADC_CFGR_EXTEN_Msk | ADC_CFGR_EXTSEL_Msk);
+    adc_pwm_synchronized = 0U;
+}
+#endif
+
 HAL_StatusTypeDef BuckADC_UsePWMSynchronizedTrigger(void)
 {
     if (adc_initialized == 0U) return HAL_ERROR;

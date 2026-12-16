@@ -11,6 +11,39 @@
 #define VOFA_VALUE_SCALE     10000U
 
 static UART_HandleTypeDef vofa_uart;
+#if CHARGE_2015
+#include "charge_2015.h"
+#include <string.h>
+/* Optional direct UART terminal. The read-only TCP bridge cannot send commands. */
+static uint8_t rx;
+static char command[8];
+static unsigned used;
+
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *uart)
+{
+    if (uart != &vofa_uart) return;
+    if (rx == '\n' || rx == '\r') {
+        if (used == 4 && !memcmp(command, "STOP", 4)) charge_run = 0U;
+        else if (used == 5 && !memcmp(command, "START", 5)) charge_run = 1U;
+        else if (used == 6 && !memcmp(command, "SET ", 4)
+                 && command[4] >= '1' && command[4] <= '2'
+                 && command[5] >= '0' && command[5] <= '9') {
+            unsigned set = 10U * (command[4] - '0') + command[5] - '0';
+            if (set <= 20U) charge_set_dA = set;
+        }
+        used = 0;
+    } else if (used < sizeof command) command[used++] = (char)rx;
+    (void)HAL_UART_Receive_IT(uart, &rx, 1);
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
+{
+    if (uart != &vofa_uart) return;
+    charge_run = 0U;
+    used = sizeof command;
+    (void)HAL_UART_Receive_IT(uart, &rx, 1);
+}
+#endif
 static uint8_t vofa_tx_buffer[512];
 static uint8_t vofa_ready;
 static uint32_t vofa_next_tick;
@@ -87,6 +120,9 @@ void VOFA_Init(void)
 
     HAL_NVIC_SetPriority(USART1_IRQn, 5U, 0U);
     HAL_NVIC_EnableIRQ(USART1_IRQn);
+#if CHARGE_2015
+    (void)HAL_UART_Receive_IT(&vofa_uart, &rx, 1);
+#endif
     vofa_next_tick = HAL_GetTick();
     vofa_ready = 1U;
 }

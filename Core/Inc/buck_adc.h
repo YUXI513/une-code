@@ -182,6 +182,9 @@ extern volatile BuckADCFirstInputRail adc_first_input_rail;
  * Call from main context only, with SysTick running. No IRQ/DMA is used. */
 HAL_StatusTypeDef BuckADC_Init(void);
 HAL_StatusTypeDef BuckADC_ReadVoltage(void);
+#if CHARGE_2015
+void BuckADC_EndChargeSync(void);
+#endif
 HAL_StatusTypeDef BuckADC_UsePWMSynchronizedTrigger(void);
 uint32_t BuckADC_GetRawPlus(void);
 uint32_t BuckADC_GetRawMinus(void);

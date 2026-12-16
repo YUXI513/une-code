@@ -189,7 +189,12 @@ void SysTick_Handler(void)
 
   /* USER CODE END SysTick_IRQn 0 */
   HAL_IncTick();
+#if CHARGE_2015
+  extern void Charge2015_Guard(uint32_t now);
+  Charge2015_Guard(HAL_GetTick());
+#else
   BuckControl_TickGuard(HAL_GetTick());
+#endif
   /* USER CODE BEGIN SysTick_IRQn 1 */
 
   /* USER CODE END SysTick_IRQn 1 */
