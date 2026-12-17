@@ -4,6 +4,7 @@
 
 #define ADC_POLL_TIMEOUT_MS  2U
 #define ADC_SEQUENCE_RANKS   BUCK_ADC_REGULAR_RANK_COUNT
+#define ADC_CURRENT_SEQUENCE_RANKS 9U
 #define ADC_MAX_RAW          4095U
 #if defined(BUCK_OPEN_LOOP_TEST) && BUCK_OPEN_LOOP_TEST
 #define OPEN_CURRENT_SYNC 1
@@ -425,15 +426,18 @@ static HAL_StatusTypeDef InitializeReference(void)
 static void InitializeCurrentADC(GPIO_InitTypeDef *gpio,
                                  const ADC_ChannelConfTypeDef *voltage_channel)
 {
-    static const uint32_t current_channels[4] = {
-        ADC_CHANNEL_14, /* PB11: AMC1200 input-current VOUTP */
-        ADC_CHANNEL_13, /* PA5:  AMC1200 input-current VOUTN */
-        ADC_CHANNEL_11, /* PC5:  AMC1200 output-current VOUTP */
-        ADC_CHANNEL_12  /* PB2:  AMC1200 output-current VOUTN */
+    static const uint32_t current_channels[ADC_CURRENT_SEQUENCE_RANKS] = {
+        ADC_CHANNEL_14, ADC_CHANNEL_14, ADC_CHANNEL_14,
+        ADC_CHANNEL_13, ADC_CHANNEL_13,
+        ADC_CHANNEL_11, ADC_CHANNEL_11,
+        ADC_CHANNEL_12, ADC_CHANNEL_12
     };
-    static const uint32_t current_ranks[4] = {
+    static const uint32_t current_ranks[ADC_CURRENT_SEQUENCE_RANKS] = {
         ADC_REGULAR_RANK_1, ADC_REGULAR_RANK_2,
-        ADC_REGULAR_RANK_3, ADC_REGULAR_RANK_4
+        ADC_REGULAR_RANK_3, ADC_REGULAR_RANK_4,
+        ADC_REGULAR_RANK_5, ADC_REGULAR_RANK_6,
+        ADC_REGULAR_RANK_7, ADC_REGULAR_RANK_8,
+        ADC_REGULAR_RANK_9
     };
     ADC_ChannelConfTypeDef channel = *voltage_channel;
 
@@ -450,7 +454,7 @@ static void InitializeCurrentADC(GPIO_InitTypeDef *gpio,
 
     hadc2.Instance = ADC2;
     hadc2.Init = hadc1.Init;
-    hadc2.Init.NbrOfConversion = 4U;
+    hadc2.Init.NbrOfConversion = ADC_CURRENT_SEQUENCE_RANKS;
     if (HAL_ADC_Init(&hadc2) != HAL_OK
         || HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED) != HAL_OK)
     {
@@ -461,7 +465,7 @@ static void InitializeCurrentADC(GPIO_InitTypeDef *gpio,
     }
 
     adc_calfact[1] = HAL_ADCEx_Calibration_GetValue(&hadc2, ADC_SINGLE_ENDED);
-    for (uint32_t rank = 0U; rank < 4U; ++rank)
+    for (uint32_t rank = 0U; rank < ADC_CURRENT_SEQUENCE_RANKS; ++rank)
     {
         channel.Channel = current_channels[rank];
         channel.Rank = current_ranks[rank];
@@ -887,7 +891,7 @@ static HAL_StatusTypeDef ReadCurrentFrame(uint32_t values[4], uint32_t *reason)
     if (status != HAL_OK)
         *reason = BUCK_ADC_CURRENT_ERR_SAMPLE;
 
-    for (uint32_t rank = 0U; status == HAL_OK && rank < 4U; ++rank)
+    for (uint32_t rank = 0U; status == HAL_OK && rank < ADC_CURRENT_SEQUENCE_RANKS; ++rank)
     {
         status = HAL_ADC_PollForConversion(&hadc2, ADC_POLL_TIMEOUT_MS);
         if (status != HAL_OK)
@@ -903,14 +907,16 @@ static HAL_StatusTypeDef ReadCurrentFrame(uint32_t values[4], uint32_t *reason)
             status = HAL_ERROR;
             break;
         }
-        if (((flags & ADC_FLAG_EOS) != 0U) != (rank == 3U))
+        if (((flags & ADC_FLAG_EOS) != 0U) != (rank == ADC_CURRENT_SEQUENCE_RANKS - 1U))
         {
             *reason = BUCK_ADC_CURRENT_ERR_SEQUENCE;
             status = HAL_ERROR;
             break;
         }
-        values[rank] = HAL_ADC_GetValue(&hadc2);
-        if (values[rank] > ADC_MAX_RAW)
+        uint32_t value = HAL_ADC_GetValue(&hadc2);
+        if (rank > 0U && (rank & 1U) != 0U)
+            values[(rank - 1U) / 2U] = value;
+        if (value > ADC_MAX_RAW)
         {
             *reason = BUCK_ADC_CURRENT_ERR_SAMPLE;
             status = HAL_ERROR;

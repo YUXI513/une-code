@@ -141,6 +141,10 @@ function(add_adc_comparison target sample_time oversample_ratio)
         ADC_ONLY_TEST=1
         BUCK_ADC_VOLTAGE_SAMPLE_TIME=${sample_time}
         BUCK_ADC_OVERSAMPLE_RATIO=${oversample_ratio})
+    if(ARGC GREATER 3)
+        target_compile_definitions(${target} PRIVATE
+            BUCK_ADC_CURRENT_SAMPLE_TIME=${ARGV3})
+    endif()
     target_link_libraries(${target} PRIVATE stm32cubemx STM32_Drivers ${TOOLCHAIN_LINK_LIBRARIES})
     target_link_options(${target} PRIVATE "-Wl,-Map=${target}.map")
 endfunction()
@@ -148,6 +152,7 @@ add_adc_comparison(DEMO_ADC_COMPARE_47 ADC_SAMPLETIME_47CYCLES_5 0)
 add_adc_comparison(DEMO_ADC_COMPARE_92 ADC_SAMPLETIME_92CYCLES_5 0)
 add_adc_comparison(DEMO_ADC_COMPARE_OSR16 ADC_SAMPLETIME_47CYCLES_5 16)
 add_adc_comparison(DEMO_ADC_COMPARE_OSR64 ADC_SAMPLETIME_47CYCLES_5 64)
+add_adc_comparison(DEMO_ADC_CURRENT_92 ADC_SAMPLETIME_6CYCLES_5 0 ADC_SAMPLETIME_92CYCLES_5)
 
 # "无控制无触发PWM": direct 50% complementary PWM on the existing PA10/PB15
 # pins. This image bypasses ADC, PID, ADC trigger setup and application start logic.
